@@ -1,0 +1,26 @@
+# Local phone dumps, backups, firmware, and Apple/vendor binaries (NEVER commit)
+/tanzanite-dump/
+/refs/
+/backup/
+/build/
+/logs/
+fw-*/
+*.img
+*.dtb
+*.bin
+*.ipsw
+*.apfs
+*.dmg
+*.ko
+*.dylib
+*.metallib
+*.zst
+
+# Nested upstream clone (avoid accidental gitlink commit unless explicitly restructured)
+/xnu-kernel-mtk-helio/
+
+# Local agent / private tooling
+.sober/
+.agents/
+__pycache__/
+*.pyc

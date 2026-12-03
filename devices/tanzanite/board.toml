@@ -1,0 +1,55 @@
+# Xiaomi Redmi Note 14 4G (tanzanite, 24117RN76O) — MediaTek MT6789 (Helio G99-Ultra)
+# Every address below was read directly from tanzanite's live /sys/firmware/fdt and /proc/iomem.
+name = "tanzanite"
+description = "Xiaomi Redmi Note 14 4G (tanzanite)"
+soc = "mt6789"
+
+# Keep features empty until each driver is ported and verified step by step.
+features = []
+
+[loader]
+kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
+chain_stub = 0x4a000000             # free System RAM (48402000-6fffffff), clear of kernel & ramoops
+xnu_base = 0x140000000              # 3 GiB contiguous free System RAM (140000000-20787ffff)
+xnu_size = 0xc0000000               # 3 GiB
+marker = 0x80000000                 # free System RAM (80000000-8bffffff); retention verified in fbdiag phase 2
+panic_log = 0x80100000              # free System RAM (80000000-8bffffff)
+panic_log_size = 0x80000
+scratch = 0x52000000                # free System RAM (clear of reserved 50700000-50efffff & initrd 66f00000+)
+test_buffer = 0xa0000000            # free System RAM (9fff0000-beffffff)
+core_order = [0, 7, 6, 1, 2, 3, 4, 5] # boot core 0, then 2x Cortex-A76 (7,6), then Cortex-A55 (1..5)
+system_partition = "xnusys"
+
+[ramoops]
+# /proc/cmdline: ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000
+# /proc/iomem: 4811f000-4815efff console, 4815f000-4815ffff ftrace, 48160000-4816ffff pmsg
+console = 0x4811f000
+console_size = 0x40000
+pmsg = 0x48160000
+pmsg_size = 0x10000
+
+[display]
+# /reserved-memory/mblock-14-framebuffer & /sys/class/graphics/fb0 (1080x2400, 32 bpp, video mode DSC)
+fb_base = 0xfe0d0000
+fb_size = 0x1f2f000
+fb_pitch = 4352                     # align_up(1080, 32) * 4; to be confirmed via OVL0 register in fbdiag
+width = 1080
+height = 2400
+
+[fbdiag]
+marker = 0x4815f000                 # start of ramoops:ftrace(0/7) in /proc/iomem
+probes = [0x4a000000, 0x80000000, 0x140000000]
+dump = []
+
+[connsys]
+# /reserved-memory/mblock-33-consys_emi_reserved & mblock-34-shared-dma-pool_wifi-reserve-memory_dma
+emi = 0x7c000000
+emi_size = 0x500000
+wifi_dma = 0xbf000000
+wifi_dma_size = 0x600000
+
+[boot]
+android_device = "tanzanite"
+cpus = 4
+seconds = 120
+bootargs = []

@@ -1,0 +1,471 @@
+diff --git a/loader/build.sh b/loader/build.sh
+index d85f104..fda6ca1 100755
+--- a/loader/build.sh
++++ b/loader/build.sh
+@@ -39,10 +39,11 @@ if [ ! -f "$OUT/font8x16.h" ]; then
+ 	fi
+ fi
+ 
+-CFLAGS=(--target=aarch64-linux-gnu -ffreestanding -nostdlib -fno-builtin -mgeneral-regs-only -mstrict-align -Os -Wall -Wextra
++CFLAGS=(--target=aarch64-linux-gnu -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -mstrict-align -Os -Wall -Wextra
+ 	-I"$PLATFORM" -I"$OUT")
+ LOAD=$(sed -n 's/^#define HAKIOS_LOADER_KERNEL_LOAD *\(0x[0-9a-f]*\)ULL$/\1/p' "$PLATFORM/hakios_platform.h")
+-clang "${CFLAGS[@]}" "$@" -c "$HERE/start.S" -o "$OUT/start.o"
++TEXT_OFF=$((LOAD - 0x40000000))
++clang "${CFLAGS[@]}" -DTEXT_OFFSET="$TEXT_OFF" "$@" -c "$HERE/start.S" -o "$OUT/start.o"
+ clang "${CFLAGS[@]}" "$@" -c "$HERE/mtkloader.c" -o "$OUT/mtkloader.o"
+ "${LLD[@]}" --defsym=KERNEL_LOAD="$LOAD" -T "$HERE/link.ld" --oformat binary "$OUT/start.o" "$OUT/mtkloader.o" -o "$OUT/mtkloader.bin"
+ echo "build.sh: $BOARD: $(wc -c < "$OUT/mtkloader.bin" | tr -d ' ') bytes in build/loader/mtkloader.bin"
+diff --git a/loader/build_fbdiag.sh b/loader/build_fbdiag.sh
+index b7d14c9..65fa96b 100755
+--- a/loader/build_fbdiag.sh
++++ b/loader/build_fbdiag.sh
+@@ -10,10 +10,11 @@ OUT=$ROOT/build/loader
+ BOARD=${HAKIOS_BOARD:-$("$ROOT/tools/boards.py" which)}
+ PLATFORM=$ROOT/build/boards/$BOARD
+ if [ -x "$ROOT/build/zig/zig" ]; then LLD=("$ROOT/build/zig/zig" ld.lld); else LLD=(ld.lld); fi
+-CFLAGS=(--target=aarch64-linux-gnu -ffreestanding -nostdlib -fno-builtin -mgeneral-regs-only -mstrict-align -O2 -Wall -Wextra
++CFLAGS=(--target=aarch64-linux-gnu -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -mgeneral-regs-only -mstrict-align -O2 -Wall -Wextra
+ 	-I"$PLATFORM" -I"$OUT")
+ LOAD=$(sed -n 's/^#define HAKIOS_LOADER_KERNEL_LOAD *\(0x[0-9a-f]*\)ULL$/\1/p' "$PLATFORM/hakios_platform.h")
+-clang "${CFLAGS[@]}" -c "$HERE/fbdiag_start.S" -o "$OUT/fbdiag_start.o"
++TEXT_OFF=$((LOAD - 0x40000000))
++clang "${CFLAGS[@]}" -DTEXT_OFFSET="$TEXT_OFF" -c "$HERE/fbdiag_start.S" -o "$OUT/fbdiag_start.o"
+ clang "${CFLAGS[@]}" -c "$HERE/fbdiag.c" -o "$OUT/fbdiag.o"
+ "${LLD[@]}" --defsym=KERNEL_LOAD="$LOAD" -T "$HERE/link.ld" --oformat binary "$OUT/fbdiag_start.o" "$OUT/fbdiag.o" -o "$OUT/fbdiag.bin"
+ BOOT=${ANDROID_BOOT:-$ROOT/backup/boot_a_magisk.img}
+diff --git a/loader/chainboot.py b/loader/chainboot.py
+index e25b337..a8113b5 100644
+--- a/loader/chainboot.py
++++ b/loader/chainboot.py
+@@ -1,34 +1,45 @@
+ #!/usr/bin/env python3
+ """
+-Put a bare-metal program in front of Android's kernel in a boot image (header v2).
++Put a bare-metal program in front of Android's kernel in a boot image (header v2, v3, or v4).
+ 
+-  chainboot.py <android-boot.img> <program.bin> <out.img> [payload.bin]
++  chainboot.py <android-boot.img> <program.bin> <out.img> [payload.bin] [--partition-size SIZE]
+ 
+-LK decompresses the kernel to 0x40080000 and enters it there. The new kernel is gzip of:
++LK decompresses the kernel to kernel_load and enters it there. The new kernel is gzip of:
+ program.bin, padded to CHAIN_OFFSET, then Android's own (uncompressed) Image. The program runs
+-first and then moves the Image down to 0x40080000 and starts it (mtkloader/fbdiag.c). An optional
++first and then moves the Image down to kernel_load and starts it (mtkloader/fbdiag.c). An optional
+ payload (mtkloader's "XNUP") follows the Image, 16-aligned. The program's own arm64 header gets
+ the Image's length in res2 (0x28), the payload's offset in res3 (0x30) and a covering image_size.
+-Everything else - header fields, cmdline, ramdisk, dtb - is copied from the Android image.
++Everything else - header fields, cmdline, ramdisk, dtb/signature - is copied from the Android image.
+ """
++import argparse
+ import gzip
+ import hashlib
+ import struct
+ import sys
+ 
+ CHAIN_OFFSET = 0x40000
+-BOOT_PARTITION = 32 << 20
++BOOT_PARTITION_V2 = 32 << 20
++BOOT_PARTITION_V34 = 64 << 20
++V34_PAGE = 4096
+ 
+ 
+ def pad(b, n):
+     return b + b'\0' * (-len(b) % n)
+ 
+ 
+-def main():
+-    src, prog_path, out = sys.argv[1:4]
+-    payload = open(sys.argv[4], 'rb').read() if len(sys.argv) > 4 else b''
+-    d = open(src, 'rb').read()
+-    assert d[:8] == b'ANDROID!', 'not an Android boot image'
++def parse_size(s):
++    s = s.strip()
++    mult = 1
++    if s and s[-1] in 'kKmMgG':
++        mult = {'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30}[s[-1].lower()]
++        s = s[:-1]
++    n = int(s)
++    if n <= 0:
++        raise ValueError(s)
++    return n * mult
++
++
++def parse_v2(d):
+     ksize, _, rsize, _, ssize, _, _, page, hver = struct.unpack_from('<9I', d, 8)
+     assert hver == 2, f'header v{hver}, expected 2'
+     rdo_size = struct.unpack_from('<I', d, 1632)[0]
+@@ -43,12 +54,69 @@ def main():
+     second = d[off:off + ssize]; off += pages(ssize)
+     rdo = d[off:off + rdo_size]; off += pages(rdo_size)
+     dtb = d[off:off + dtb_size]
++    return {
++        'hver': 2, 'page': page, 'header': bytearray(d[:page]),
++        'kernel': kernel, 'ramdisk': ramdisk, 'second': second,
++        'rdo': rdo, 'dtb': dtb, 'sig': b'',
++    }
++
++
++def parse_v34(d):
++    ksize, rsize, _, hsize = struct.unpack_from('<4I', d, 8)
++    hver = struct.unpack_from('<I', d, 40)[0]
++    sig_size = struct.unpack_from('<I', d, 1580)[0] if hver >= 4 else 0
++    page = V34_PAGE
++
++    def pages(n):
++        return (n + page - 1) // page * page
++
++    off = page
++    kernel = d[off:off + ksize]; off += pages(ksize)
++    ramdisk = d[off:off + rsize]; off += pages(rsize)
++    sig = d[off:off + sig_size] if sig_size else b''
++    return {
++        'hver': hver, 'page': page, 'header': bytearray(d[:page]),
++        'kernel': kernel, 'ramdisk': ramdisk, 'second': b'',
++        'rdo': b'', 'dtb': b'', 'sig': sig,
++    }
++
++
++def main():
++    ap = argparse.ArgumentParser(description='Pack bare-metal program in front of Android kernel (header v2/v3/v4)')
++    ap.add_argument('src', help='Android boot image (header v2/v3/v4)')
++    ap.add_argument('prog', help='bare-metal program (arm64 Image header)')
++    ap.add_argument('out', help='output boot image')
++    ap.add_argument('payload', nargs='?', default='', help='optional payload (mtkloader "XNUP")')
++    ap.add_argument('--partition-size', default='', metavar='SIZE',
++                    help='boot partition limit (default 32M for v2, 64M for v3/v4)')
++    args = ap.parse_args()
++
++    payload = open(args.payload, 'rb').read() if args.payload else b''
++    d = open(args.src, 'rb').read()
++    assert d[:8] == b'ANDROID!', 'not an Android boot image'
++
++    hver = struct.unpack_from('<I', d, 40)[0]
++    hsize = struct.unpack_from('<I', d, 20)[0]
++    if hver in (3, 4) and hsize in (1580, 1584):
++        h = parse_v34(d)
++        default_limit = BOOT_PARTITION_V34
++    elif hver == 2:
++        h = parse_v2(d)
++        default_limit = BOOT_PARTITION_V2
++    else:
++        raise SystemExit(f'unsupported boot header: version={hver}, header_size={hsize}')
++
++    boot_partition = parse_size(args.partition_size) if args.partition_size else default_limit
++    page = h['page']
++    kernel, ramdisk, second, rdo, dtb, sig = (
++        h['kernel'], h['ramdisk'], h['second'], h['rdo'], h['dtb'], h['sig']
++    )
+ 
+     image = gzip.decompress(kernel) if kernel[:2] == b'\x1f\x8b' else kernel
+     assert image[0x38:0x3c] == b'ARM\x64', 'Android kernel is not an arm64 Image'
+     linux_image_size = struct.unpack_from('<Q', image, 0x10)[0]
+ 
+-    prog = bytearray(open(prog_path, 'rb').read())
++    prog = bytearray(open(args.prog, 'rb').read())
+     assert prog[0x38:0x3c] == b'ARM\x64', 'program has no arm64 header'
+     assert len(prog) <= CHAIN_OFFSET, 'program too large'
+     payload_off = CHAIN_OFFSET + len(pad(image, 16)) if payload else 0
+@@ -61,22 +129,23 @@ def main():
+         blob = pad(blob, 16) + payload
+     new_kernel = gzip.compress(blob, 9, mtime=0)
+ 
+-    hdr = bytearray(d[:page])
++    hdr = h['header']
+     struct.pack_into('<I', hdr, 8, len(new_kernel))
+-    sha = hashlib.sha1()
+-    for part in (new_kernel, ramdisk, second, rdo, dtb):
+-        sha.update(part)
+-        sha.update(struct.pack('<I', len(part)))
+-    hdr[576:608] = pad(sha.digest(), 32)
+-
+-    img = bytes(hdr) + pad(new_kernel, page) + pad(ramdisk, page) + pad(second, page) + pad(rdo, page) + pad(dtb, page)
+-    # boot_a on the first phone is 32 MB: an image any larger is refused by fastboot, and a script that
+-    # sends fastboot's output nowhere would carry on as if it had been flashed
+-    if len(img) > BOOT_PARTITION:
+-        raise SystemExit(f'{out}: {len(img)} bytes, more than the {BOOT_PARTITION} of the boot partition '
+-                         f'({len(img) - BOOT_PARTITION} too many): the payload has to shrink')
+-    open(out, 'wb').write(img)
+-    print(f'{out}: {len(img)} bytes (program {len(prog)}, Image {len(image)}, payload {len(payload)}, kernel gz {len(new_kernel)})')
++    if h['hver'] == 2:
++        sha = hashlib.sha1()
++        for part in (new_kernel, ramdisk, second, rdo, dtb):
++            sha.update(part)
++            sha.update(struct.pack('<I', len(part)))
++        hdr[576:608] = pad(sha.digest(), 32)
++
++    img = (bytes(hdr) + pad(new_kernel, page) + pad(ramdisk, page) + pad(second, page)
++           + pad(rdo, page) + pad(dtb, page) + pad(sig, page))
++    if len(img) > boot_partition:
++        raise SystemExit(f'{args.out}: {len(img)} bytes, more than the {boot_partition} of the boot partition '
++                         f'({len(img) - boot_partition} too many): the payload has to shrink')
++    open(args.out, 'wb').write(img)
++    print(f'{args.out}: {len(img)} bytes (hver={h["hver"]}, program {len(prog)}, Image {len(image)}, '
++          f'payload {len(payload)}, kernel gz {len(new_kernel)})')
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/loader/fbdiag.c b/loader/fbdiag.c
+index b1b1bc6..6df2708 100644
+--- a/loader/fbdiag.c
++++ b/loader/fbdiag.c
+@@ -86,7 +86,6 @@ static void __attribute__((noreturn)) chain_android(void)
+ 	 * in this program's own header (res2, offset 0x28). */
+ 	const volatile uint32_t *hdr = (const volatile uint32_t *)_start;
+ 	image_size = ((uint64_t)hdr[11] << 32 | hdr[10]);
+-	image_size = (image_size + 7) & ~7ULL;
+ 	dbg_puts("chaining to Android kernel, ");
+ 	dbg_dec(image_size);
+ 	dbg_puts(" bytes\n");
+@@ -197,7 +196,7 @@ void fbdiag_main(uint64_t dtb)
+ 	uint32_t l0_con = rd32(OVL0_BASE + OVL_L0_CON);
+ 	uint64_t fb = LK_FB_BASE;
+ 	uint32_t pitch = LK_FB_PITCH;
+-	if (l0_addr >= LK_FB_BASE && l0_addr < LK_FB_BASE + LK_FB_SIZE && l0_pitch >= PANEL_W * 4 && l0_pitch <= 4096) {
++	if (l0_addr >= LK_FB_BASE && l0_addr < LK_FB_BASE + LK_FB_SIZE && l0_pitch >= PANEL_W * 4 && l0_pitch <= 8192) {
+ 		fb = l0_addr;
+ 		pitch = l0_pitch;
+ 	}
+diff --git a/loader/fbdiag_start.S b/loader/fbdiag_start.S
+index 157be53..1991722 100644
+--- a/loader/fbdiag_start.S
++++ b/loader/fbdiag_start.S
+@@ -6,10 +6,14 @@
+ .global _start
+ .section .text.boot
+ 
++#ifndef TEXT_OFFSET
++#define TEXT_OFFSET 0x80000
++#endif
++
+ _start:
+     b       entry               /* code0 */
+     .word   0                   /* code1 */
+-    .quad   0x80000             /* text_offset */
++    .quad   TEXT_OFFSET         /* text_offset */
+     .quad   0x02000000          /* image_size */
+     .quad   0x0a                /* flags */
+     .quad   0
+@@ -32,8 +36,9 @@ entry:
+     b       2f
+ 1:  msr     vbar_el1, x2
+ 2:
++    /* Stack above _start inside the 256 KiB CHAIN_OFFSET band (safe even when _start == DRAM base 0x40000000) */
+     adr     x0, _start
+-    sub     x0, x0, #0x8000
++    add     x0, x0, #0x37000
+     mov     sp, x0
+ 
+     ldr     x0, =__bss_start
+@@ -56,10 +61,53 @@ entry:
+ .global chain_stub
+ .global chain_stub_end
+ chain_stub:
+-1:  ldr     x6, [x2], #8
+-    str     x6, [x1], #8
+-    subs    x3, x3, #8
++    cmp     x1, x2
++    b.ls    2f
++    add     x6, x2, x3
++    cmp     x1, x6
++    b.hs    2f
++
++    /* backward copy (dst > src with overlap): doublewords then leading remainder bytes */
++    lsr     x7, x3, #3
++    lsl     x7, x7, #3
++    cbz     x7, 5f
++    add     x7, x2, x7
++1:  sub     x7, x7, #8
++    ldr     x6, [x7]
++    add     x8, x1, x7
++    sub     x8, x8, x2
++    str     x6, [x8]
++    cmp     x7, x2
+     b.hi    1b
++5:  lsl     x7, x3, #61
++    lsr     x7, x7, #61
++    cbz     x7, 3f
++4:  sub     x7, x7, #1
++    ldrb    w6, [x2, x7]
++    add     x8, x1, x7
++    sub     x8, x8, x2
++    strb    w6, [x8]
++    cbnz    x7, 4b
++    b       3f
++
++2:  /* forward copy: doublewords then trailing remainder bytes */
++    lsr     x7, x3, #3
++    lsl     x7, x7, #3
++    cbz     x7, 9f
++    add     x7, x2, x7
++8:  ldr     x6, [x2], #8
++    str     x6, [x1], #8
++    cmp     x2, x7
++    b.lo    8b
++9:  lsl     x7, x3, #61
++    lsr     x7, x7, #61
++    cbz     x7, 3f
++10: sub     x7, x7, #1
++    ldrb    w6, [x2, x7]
++    strb    w6, [x1, x7]
++    cbnz    x7, 10b
++
++3:
+     dsb     sy
+     ic      iallu
+     dsb     sy
+@@ -90,7 +138,7 @@ fault_common:
+     mrs     x2, elr_el1
+     mrs     x3, far_el1
+ 2:  adr     x5, _start
+-    sub     sp, x5, #0x10000
++    add     sp, x5, #0x3f000
+     bl      fbdiag_fault
+ 3:  wfe
+     b       3b
+diff --git a/loader/mtkloader.c b/loader/mtkloader.c
+index 2ef85ec..76ae337 100644
+--- a/loader/mtkloader.c
++++ b/loader/mtkloader.c
+@@ -1884,6 +1884,7 @@ void watcher_main(void)
+ 		dbg_dec(rd32(kva_to_pa(xsyms.log_len)));
+ 	}
+ 	/* Where the first core is: find its PMU in the cpu_dbgapb window, sample PMPCSR. */
++#ifdef HAKIOS_SOC_DEBUG_CORE0
+ 	{
+ 		const uint64_t win = HAKIOS_SOC_DEBUG_CORE0; /* cpu_dbgapb, core 0 */
+ 		uint64_t fb_saved = fbc.base, pmu = 0;
+@@ -1922,6 +1923,7 @@ void watcher_main(void)
+ 		}
+ 		fbc.base = fb_saved;
+ 	}
++#endif
+ 	/*
+ 	 * Is the virtual timer's PPI 27 even reaching the first core? GICR frame 0 is its
+ 	 * redistributor (SGI/PPI page at +0x10000); pending but not active means the GIC latched
+@@ -2061,8 +2063,8 @@ static uint32_t cpu_mhz(void)
+ #define TOUCH_STAGE         HAKIOS_LOADER_SCRATCH
+ 
+ /* The SPI clock mux as we found it, so that Android can be given it back that way. */
+-static uint32_t touch_clk_cfg2;
+-static int touch_clk_cfg2_seen;
++static uint32_t touch_clk_cfg2 __attribute__((unused));
++static int touch_clk_cfg2_seen __attribute__((unused));
+ 
+ /*
+  * The controller keeps its firmware in RAM and loses it at every reset, so whoever boots the
+diff --git a/loader/start.S b/loader/start.S
+index 44dcef6..904b652 100644
+--- a/loader/start.S
++++ b/loader/start.S
+@@ -16,11 +16,15 @@
+ .global irq_wait
+ .section .text.boot
+ 
++#ifndef TEXT_OFFSET
++#define TEXT_OFFSET 0x80000
++#endif
++
+ _start:
+     /* Linux ARM64 Image header (64 bytes); tools/chainboot.py fills image_size, res2, res3 */
+     b       primary_entry       /* code0 */
+     .word   0                   /* code1 */
+-    .quad   0x80000             /* text_offset */
++    .quad   TEXT_OFFSET         /* text_offset */
+     .quad   0x02000000          /* image_size */
+     .quad   0x0a                /* flags: little-endian, 4K pages, anywhere */
+     .quad   0                   /* res2: length of Android's Image (at CHAIN_OFFSET) */
+@@ -43,9 +47,9 @@ primary_entry:
+     b       20f
+ 10: msr     vbar_el1, x2
+ 20:
+-    /* Stack just below the load address (0x40078000), BSS cleared */
++    /* Stack above _start inside CHAIN_OFFSET (0x40000), safe even when _start == DRAM base 0x40000000 */
+     adr     x0, _start
+-    sub     x0, x0, #0x8000
++    add     x0, x0, #0x37000
+     mov     sp, x0
+     ldr     x0, =__bss_start
+     ldr     x1, =__bss_end
+@@ -90,10 +94,51 @@ jump_to_kernel:
+  * it as LK would have. C copies the stub out of the way first. Position independent.
+  */
+ chain_stub:
+-1:  ldr     x6, [x2], #8
+-    str     x6, [x1], #8
+-    subs    x3, x3, #8
++    cmp     x1, x2
++    b.ls    2f
++    add     x6, x2, x3
++    cmp     x1, x6
++    b.hs    2f
++
++    lsr     x7, x3, #3
++    lsl     x7, x7, #3
++    cbz     x7, 5f
++    add     x7, x2, x7
++1:  sub     x7, x7, #8
++    ldr     x6, [x7]
++    add     x8, x1, x7
++    sub     x8, x8, x2
++    str     x6, [x8]
++    cmp     x7, x2
+     b.hi    1b
++5:  lsl     x7, x3, #61
++    lsr     x7, x7, #61
++    cbz     x7, 3f
++4:  sub     x7, x7, #1
++    ldrb    w6, [x2, x7]
++    add     x8, x1, x7
++    sub     x8, x8, x2
++    strb    w6, [x8]
++    cbnz    x7, 4b
++    b       3f
++
++2:  lsr     x7, x3, #3
++    lsl     x7, x7, #3
++    cbz     x7, 9f
++    add     x7, x2, x7
++8:  ldr     x6, [x2], #8
++    str     x6, [x1], #8
++    cmp     x2, x7
++    b.lo    8b
++9:  lsl     x7, x3, #61
++    lsr     x7, x7, #61
++    cbz     x7, 3f
++10: sub     x7, x7, #1
++    ldrb    w6, [x2, x7]
++    strb    w6, [x1, x7]
++    cbnz    x7, 10b
++
++3:
+     dsb     sy
+     ic      iallu
+     dsb     sy
+@@ -144,7 +189,7 @@ xnu_return_stub:
+     mrs     x10, ttbr1_el1
+     str     x10, [x9, #24]
+     adr     x9, _start
+-    sub     sp, x9, #0x8000
++    add     sp, x9, #0x37000
+     mov     x0, x19
+     mov     x1, x20
+     mov     x2, x21
+@@ -214,7 +259,7 @@ watcher_entry:
+     add     x9, x9, :lo12:mtk_vectors
+     msr     vbar_el1, x9
+     adr     x9, _start
+-    sub     sp, x9, #0x18000
++    add     sp, x9, #0x27000
+     bl      watcher_main
+ 1:  wfe
+     b       1b
+@@ -321,7 +366,7 @@ fault_common:
+     mrs     x2, elr_el1
+     mrs     x3, far_el1
+ 2:  adr     x5, _start
+-    sub     sp, x5, #0x10000
++    add     sp, x5, #0x3f000
+     bl      loader_fault
+ 3:  wfe
+     b       3b

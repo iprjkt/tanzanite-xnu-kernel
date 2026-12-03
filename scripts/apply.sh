@@ -1,0 +1,29 @@
+#!/bin/bash
+# Apply tanzanite SoC/board configs and upstream patches into ./xnu-kernel-mtk-helio
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+UPSTREAM="${UPSTREAM:-$ROOT/xnu-kernel-mtk-helio}"
+
+if [ ! -d "$UPSTREAM/.git" ]; then
+    echo "error: upstream repo not found at $UPSTREAM" >&2
+    echo "run: git clone --depth 1 https://github.com/oosexgang/xnu-kernel-mtk-helio.git \"$UPSTREAM\"" >&2
+    exit 1
+fi
+
+mkdir -p "$UPSTREAM/soc" "$UPSTREAM/devices/tanzanite"
+cp -f "$ROOT/soc/mt6789.toml" "$UPSTREAM/soc/mt6789.toml"
+cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.toml"
+
+for p in "$ROOT"/patches/*.patch; do
+    [ -f "$p" ] || continue
+    if git -C "$UPSTREAM" apply --reverse --check "$p" 2>/dev/null; then
+        echo "already applied: $(basename "$p")"
+    else
+        git -C "$UPSTREAM" apply --check "$p"
+        git -C "$UPSTREAM" apply "$p"
+        echo "applied: $(basename "$p")"
+    fi
+done
+
+echo "sync complete -> $UPSTREAM"

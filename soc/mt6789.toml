@@ -1,0 +1,52 @@
+# MediaTek Helio G99-Ultra (MT6789).
+# Every address below was read directly from tanzanite's live /sys/firmware/fdt (MT6789G).
+name = "mt6789"
+description = "MediaTek Helio G99-Ultra (MT6789)"
+
+[platform]
+io_base = 0x0c000000                # covers GIC (0x0c000000) through MDPSYS (0x1f000000)
+io_size = 0x14000000                # ends at 0x20000000
+gic_dist = 0x0c000000               # /interrupt-controller (arm,gic-v3), reg 0 (size 0x40000)
+gic_redist = 0x0c040000             # /interrupt-controller (arm,gic-v3), reg 1 (size 0x200000)
+uart0 = 0x11002000                  # /soc/serial@11002000 (mediatek,mt6577-uart), also earlycon
+cores = 8                           # /cpus: 6x Cortex-A55 (0..5) + 2x Cortex-A76 (6..7)
+core_shift = 8                      # MPIDR aff1 shift
+big_cores = [6, 7]                  # Cortex-A76 (CPU part 0xd0b)
+psci = "smc"                        # /psci: arm,psci-1.0, method = smc
+
+[blocks]
+topckgen = 0x10000000               # /soc/topckgen@10000000
+infracfg_ao = 0x10001000            # /soc/infracfg_ao@10001000
+gpio = 0x10005000                   # /soc/gpio@10005000
+spm = 0x10006000                    # /soc/sleep@10006000 (/power-controller@10006000)
+toprgu = 0x10007000                 # /soc/watchdog@10007000 (mediatek,mt6789-wdt)
+apmixed = 0x1000c000                # /soc/apmixed@1000c000
+pwrap = 0x10026000                  # /soc/pwrap@10026000 (mediatek,mt6789-pwrap -> MT6366/MT6358)
+keypad = 0x10010000                 # /soc/kp@10010000
+scp_sram = 0x10500000               # /soc/scp@10500000 reg 0 (size 0xc0000)
+scp_cfg = 0x10724000                # /soc/scp@10500000 reg 1
+scp_clkctrl = 0x10721000            # /soc/scp@10500000 reg 2 (/soc/scp_clk_ctrl@10721000)
+ap_dma_btif_tx = 0x10217b00         # /soc/btif@1100c000 reg 1
+btif = 0x1100c000                   # /soc/btif@1100c000 reg 0
+spi2 = 0x11012000                   # /soc/spi2@11012000
+msdc0 = 0x11230000                  # /soc/mmc@11230000 (unused on UFS boards; UFS is 0x11270000)
+msdc1 = 0x11240000                  # /soc/mmc@11240000 (microSD slot)
+mfgcfg = 0x13fbf000                 # /syscon@13fbf000 (/soc/g3d_config@13fbf000)
+mali = 0x13000000                   # /soc/mali@13000000 (Mali-G57 MC2 r0p1 0x9093, Valhall v9 JM)
+mmsys = 0x14000000                  # /soc/dispsys_config@14000000
+disp_mutex0 = 0x14001000            # /soc/disp_mutex@14001000
+smi_common = 0x14002000             # /soc/smi_disp_comm@14002000
+disp_ovl0 = 0x14005000              # /soc/disp_ovl0@14005000
+conn = 0x18000000                   # /soc/wifi@18000000 (size 0x100000, connac1x)
+conn_mcu = 0x18002000               # /soc/consys@18002000 reg 0
+conn_hif_on = 0x18007000            # /soc/consys@18002000 reg 4
+conn_top_misc_off = 0x180b1000      # /soc/consys@18002000 reg 5
+camsys = 0x1a000000                 # /syscon@1a000000
+
+# Additional MT6789 blocks not yet in SOC_SCHEMA (for Stage 2/3 drivers):
+#   ufshci     = 0x11270000 (size 0x2300, mediatek,mt8183-ufshci)
+#   i2c_touch  = 0x11e00000 (mediatek,mt6983-i2c, DMA 0x10217080 -> FocalTech FT3519T @ 0x38)
+#   disp_dsi0  = 0x14013000 (o7_38_0c_0a_dsc_vdo, 1080x2400)
+#   disp_dsc0  = 0x14012000
+#   usb0       = 0x11200000 (PHY 0x11f40000)
+# [cpufreq] intentionally omitted until MT6789 OPP/PLL table is verified.

@@ -1,0 +1,14 @@
+#!/bin/bash
+# Export tanzanite SoC/board configs and upstream diff from ./xnu-kernel-mtk-helio back into this repo
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+UPSTREAM="${UPSTREAM:-$ROOT/xnu-kernel-mtk-helio}"
+PATCH="$ROOT/patches/0001-mt6789-header-v4-and-0x40000000-loader.patch"
+
+mkdir -p "$ROOT/soc" "$ROOT/devices/tanzanite" "$ROOT/patches"
+cp -f "$UPSTREAM/soc/mt6789.toml" "$ROOT/soc/mt6789.toml"
+cp -f "$UPSTREAM/devices/tanzanite/board.toml" "$ROOT/devices/tanzanite/board.toml"
+git -C "$UPSTREAM" diff > "$PATCH"
+
+echo "exported soc/mt6789.toml, devices/tanzanite/board.toml, and $(basename "$PATCH") ($(wc -l < "$PATCH") lines)"
