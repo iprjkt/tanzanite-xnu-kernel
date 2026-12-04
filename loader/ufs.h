@@ -468,6 +468,29 @@ static int ufs_fdevice_init(void)
 	return ufs_fail("fDeviceInit timeout", 1u);
 }
 
+static int ufs_tur_raw(uint8_t lun, uint8_t *last_scsi)
+{
+	uint8_t upiu[32];
+	uint8_t st = 0xffu;
+
+	for (int attempt = 0; attempt < 8; attempt++) {
+		for (int i = 0; i < 32; i++) upiu[i] = 0;
+		upiu[0] = UPIU_COMMAND;
+		upiu[2] = lun;
+		upiu[16] = 0x00; /* SCSI TEST UNIT READY */
+		if (ufs_exec_slot0(upiu, UTRD_CT_UFS | UTRD_DD_NONE, 0, 0, &st, 0)) {
+			if (last_scsi) {
+				*last_scsi = st;
+			}
+			if ((st & 0x3fu) == 0) {
+				return 1;
+			}
+		}
+		dbg_delay_ms(20);
+	}
+	return ufs_fail("TUR non-zero SCSI status", st);
+}
+
 static int ufs_init(void)
 {
 	if (ufs_ready) {
@@ -552,6 +575,11 @@ static int ufs_init(void)
 		return 0;
 	}
 	(void)ufs_hs_negotiate();
+	/* Clear post-reset UNIT ATTENTION on LUN 2 before first READ(10) */
+	if (!ufs_tur_raw(UFS_LUN, 0)) {
+		ufs_ready = 0;
+		return 0;
+	}
 	return 1;
 }
 
@@ -578,28 +606,10 @@ static int __attribute__((unused)) ufs_nop_out(void)
 
 static int __attribute__((unused)) ufs_tur(uint8_t lun, uint8_t *last_scsi)
 {
-	uint8_t upiu[32];
-	uint8_t st = 0xffu;
-
 	if (!ufs_init()) {
 		return 0;
 	}
-	for (int attempt = 0; attempt < 8; attempt++) {
-		for (int i = 0; i < 32; i++) upiu[i] = 0;
-		upiu[0] = UPIU_COMMAND;
-		upiu[2] = lun;
-		upiu[16] = 0x00; /* SCSI TEST UNIT READY */
-		if (ufs_exec_slot0(upiu, UTRD_CT_UFS | UTRD_DD_NONE, 0, 0, &st, 0)) {
-			if (last_scsi) {
-				*last_scsi = st;
-			}
-			if ((st & 0x3fu) == 0) {
-				return 1;
-			}
-		}
-		dbg_delay_ms(20);
-	}
-	return 0;
+	return ufs_tur_raw(lun, last_scsi);
 }
 
 /* Read `count` 4096-byte UFS logical blocks from `lun` starting at `lba4k` into `dst`. */

@@ -10,8 +10,8 @@ features = []
 [loader]
 kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
 chain_stub = 0x4a000000             # free System RAM (48402000-6fffffff), clear of kernel & ramoops
-xnu_base = 0x140000000              # 3 GiB contiguous free System RAM (140000000-20787ffff)
-xnu_size = 0xc0000000               # 3 GiB
+xnu_base = 0x140000000              # 3.1 GiB contiguous free System RAM (140000000-20787ffff)
+xnu_size = 0xc7000000               # 3184 MiB (safe margin below 0x207880000 reserved)
 marker = 0x4815f000                 # ramoops:ftrace zone (verified in fbdiag to survive reset, unlike general DRAM)
 panic_log = 0x80100000              # free System RAM (80000000-8bffffff)
 panic_log_size = 0x80000

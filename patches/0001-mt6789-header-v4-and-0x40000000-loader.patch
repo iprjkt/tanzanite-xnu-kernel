@@ -337,7 +337,7 @@ index 157be53..1991722 100644
  3:  wfe
      b       3b
 diff --git a/loader/mtkloader.c b/loader/mtkloader.c
-index 2ef85ec..f84f437 100644
+index 2ef85ec..3ba02a2 100644
 --- a/loader/mtkloader.c
 +++ b/loader/mtkloader.c
 @@ -25,6 +25,12 @@
@@ -489,7 +489,19 @@ index 2ef85ec..f84f437 100644
  		return 0;
  	}
  	for (uint32_t i = 0; i < count; i++) {
-@@ -683,7 +720,7 @@ static uint64_t load_system_image(void)
+@@ -677,13 +714,18 @@ static uint64_t load_system_image(void)
+ 	uint64_t lba, blocks, size = 0, done = 0, t0 = dbg_ticks(), f = dbg_freq();
+ 
+ 	if (!gpt_find(SYSTEM_PART, &lba, &blocks)) {
+-		out("no " SYSTEM_PART " partition on the flash (or the GPT could not be read)\n");
++		out("no " SYSTEM_PART " partition on the flash (err=");
++		out(flash_last_what() ? flash_last_what() : "none");
++		out(" st=");
++		out_hex(flash_last_status());
++		out(")\n");
++		flash_done();
+ 		return 0;
+ 	}
  	out(SYSTEM_PART " at block ");
  	out_hex(lba);
  	out(", ");
@@ -498,7 +510,7 @@ index 2ef85ec..f84f437 100644
  	out(" MB\n");
  
  	/*
-@@ -692,9 +729,9 @@ static uint64_t load_system_image(void)
+@@ -692,9 +734,9 @@ static uint64_t load_system_image(void)
  	 * back (the cryptexes come that way), so follow them until one does not begin with NXSB.
  	 */
  	for (uint64_t at = 0;;) {
@@ -510,7 +522,7 @@ index 2ef85ec..f84f437 100644
  			out("\n");
  			return 0;
  		}
-@@ -704,7 +741,7 @@ static uint64_t load_system_image(void)
+@@ -704,7 +746,7 @@ static uint64_t load_system_image(void)
  		uint32_t bs = *(volatile uint32_t *)(sector_buf + 36);
  		uint64_t count = *(volatile uint64_t *)(sector_buf + 40);
  
@@ -519,7 +531,7 @@ index 2ef85ec..f84f437 100644
  			out("the APFS container at ");
  			out_dec(at / 1024 / 1024);
  			out(" MB says ");
-@@ -716,7 +753,7 @@ static uint64_t load_system_image(void)
+@@ -716,7 +758,7 @@ static uint64_t load_system_image(void)
  		}
  		at += count * bs;
  		size = at;
@@ -528,7 +540,7 @@ index 2ef85ec..f84f437 100644
  			break;
  		}
  	}
-@@ -741,20 +778,20 @@ static uint64_t load_system_image(void)
+@@ -741,20 +783,20 @@ static uint64_t load_system_image(void)
  	out(": ");
  	uint32_t last_shown = 0;
  	while (done < size) {
@@ -555,7 +567,7 @@ index 2ef85ec..f84f437 100644
  		uint32_t pct = (uint32_t)(done * 100 / size);
  		if (pct >= last_shown + 10) {
  			last_shown = pct - pct % 10;
-@@ -768,6 +805,7 @@ static uint64_t load_system_image(void)
+@@ -768,6 +810,7 @@ static uint64_t load_system_image(void)
  	out(" s (");
  	out_dec(size / 1024 / (ms ? ms : 1) * 1000 / 1024);
  	out(" MB/s)\n");
@@ -563,7 +575,7 @@ index 2ef85ec..f84f437 100644
  	return size;
  }
  
-@@ -1687,7 +1725,7 @@ static void rescue_log(void)
+@@ -1687,7 +1730,7 @@ static void rescue_log(void)
  #define GICD_BASE   HAKIOS_SOC_GIC_DIST
  #define GICR_SGI    (HAKIOS_SOC_GIC_REDIST + 0x10000)
  
@@ -572,7 +584,7 @@ index 2ef85ec..f84f437 100644
  static void gic_cpu_prepare(void)
  {
  	uint64_t sre, ctlr;
-@@ -1740,7 +1778,7 @@ static void gic_fix_eoimode(void)
+@@ -1740,7 +1783,7 @@ static void gic_fix_eoimode(void)
  	out("\n");
  }
  
@@ -581,7 +593,7 @@ index 2ef85ec..f84f437 100644
  static int timer_try(int ppi, int virt)
  {
  	uint64_t f = dbg_freq(), now, grp;
-@@ -1884,6 +1922,7 @@ void watcher_main(void)
+@@ -1884,6 +1927,7 @@ void watcher_main(void)
  		dbg_dec(rd32(kva_to_pa(xsyms.log_len)));
  	}
  	/* Where the first core is: find its PMU in the cpu_dbgapb window, sample PMPCSR. */
@@ -589,7 +601,7 @@ index 2ef85ec..f84f437 100644
  	{
  		const uint64_t win = HAKIOS_SOC_DEBUG_CORE0; /* cpu_dbgapb, core 0 */
  		uint64_t fb_saved = fbc.base, pmu = 0;
-@@ -1922,6 +1961,7 @@ void watcher_main(void)
+@@ -1922,6 +1966,7 @@ void watcher_main(void)
  		}
  		fbc.base = fb_saved;
  	}
@@ -597,7 +609,7 @@ index 2ef85ec..f84f437 100644
  	/*
  	 * Is the virtual timer's PPI 27 even reaching the first core? GICR frame 0 is its
  	 * redistributor (SGI/PPI page at +0x10000); pending but not active means the GIC latched
-@@ -2061,8 +2101,8 @@ static uint32_t cpu_mhz(void)
+@@ -2061,8 +2106,8 @@ static uint32_t cpu_mhz(void)
  #define TOUCH_STAGE         HAKIOS_LOADER_SCRATCH
  
  /* The SPI clock mux as we found it, so that Android can be given it back that way. */
@@ -608,7 +620,7 @@ index 2ef85ec..f84f437 100644
  
  /*
   * The controller keeps its firmware in RAM and loses it at every reset, so whoever boots the
-@@ -2370,7 +2410,7 @@ static void __attribute__((noreturn)) run_xnu(void)
+@@ -2370,7 +2415,7 @@ static void __attribute__((noreturn)) run_xnu(void)
  		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
  	}
  	/* and the big one off the flash, if it is there (with XNU_ROOT_EMMC the kernel reads it itself) */
@@ -617,7 +629,7 @@ index 2ef85ec..f84f437 100644
  	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
  	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
  
-@@ -3468,6 +3508,366 @@ rails_off:
+@@ -3468,6 +3513,366 @@ rails_off:
  static const char cam_probe_flag[] = "HAKIOS:CAM-PROBE";
  #endif /* CAM_PROBE */
  
@@ -984,7 +996,7 @@ index 2ef85ec..f84f437 100644
  void mtkloader_main(uint64_t dtb)
  {
  	uint32_t mark = marker_get();
-@@ -3478,7 +3878,8 @@ void mtkloader_main(uint64_t dtb)
+@@ -3478,7 +3883,8 @@ void mtkloader_main(uint64_t dtb)
  	fbcon_init(fb_base, fb_pitch, 0, 1);
  
  	if (mark == MARK_DONE) {
@@ -994,7 +1006,7 @@ index 2ef85ec..f84f437 100644
  		chain_android();
  	}
  	if (mark == MARK_RUNNING) {
-@@ -3488,6 +3889,36 @@ void mtkloader_main(uint64_t dtb)
+@@ -3488,6 +3894,36 @@ void mtkloader_main(uint64_t dtb)
  	}
  
  	plog_reset();
