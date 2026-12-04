@@ -35,10 +35,11 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 .
 ├── soc/mt6789.toml                              # MT6789 SoC peripheral & platform map
 ├── devices/tanzanite/board.toml                 # Redmi Note 14 4G board configuration
+├── loader/ufs.h                                 # Read-only bare-metal UFSHCI HS-G3 driver for MT6789
 ├── patches/
 │   └── 0001-mt6789-header-v4-and-0x40000000-loader.patch
 └── scripts/
-    ├── apply.sh                                 # Apply soc/, devices/, and patches/ into xnu-kernel-mtk-helio/
+    ├── apply.sh                                 # Apply soc/, devices/, loader/, and patches/ into xnu-kernel-mtk-helio/
     └── export.sh                                # Export changes from xnu-kernel-mtk-helio/ back here
 ```
 
@@ -48,8 +49,10 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 - [x] Stage 1: `fbdiag` verified on device (`EL1`, `MPIDR=0x81000000`, `CNTFRQ=13MHz`, ramoops `0x4811f000`/`0x4815f000` survives reset, 1080×2400 ARGB video-mode FB live at `0xfe0d0000` pitch `4352`)
 - [x] Stage 2a: `mtkloader` verified on device — active LK layer `disp_ovl0_2l` (`0x14006000`, `L0_CON=0x21ff`, `L0_PITCH=0x1100`), GICv3 `EOImode=1 -> 0` + PPI 27 & PPI 30 IRQs 2/2, UFSHCI `0x11270000` live (`HCE=1`, `HCS=0x10f`, `CAP=0x3587071f`, `UTRLRSR=1`)
 - [x] Stage 2b: First native **Darwin Kernel Version 22.5.0 (`xnu-8796.121.2`)** boot (`cpus=1`, `rd=md0`) — reached `pmap_startup` (191324 free 16K pages / 3 GiB), GICv3 PPI 27, `OVL0_2L` alpha-off (`0x21ff -> 0x20ff`), `MiniIOMobileFramebuffer`, BSD + APFS mount, `board: tanzanite (mt6789)`, and `load_init_program: /sbin/launchd` in 0.19s; clean log return to Android (`37,953` bytes)
-- [ ] Stage 2c: Multi-core (`cpus=4`) + PID 1 userland test + hybrid Halium kernel chainboot
-- [ ] Stage 3: UFS (`0x11270000`) read in `mtkloader`, `xnusys` (4 GiB ext4 shrink), iOS 16.5 SpringBoard, FocalTech FT3519T touch, Mali-G57 Valhall JM, CONNSYS `connac1x`
+- [x] Stage 2c: Multi-core (`cpus=4`, `cpu0` A55 + both Cortex-A76 big cores online) + PID 1 `/sbin/launchd` (HakiOS `init` + `devfs` + `ramfs` + clean shutdown) + Hybrid Android+Halium kernel chainboot verified (`44,712` bytes log)
+- [x] Stage 3a: Bare-metal read-only UFS driver ([`loader/ufs.h`](loader/ufs.h)) verified on `11270000.ufshci` — MediaTek TFA SiP SMC `0xC2000276` wake, UniPro `DME_RESET -> DME_ENABLE -> DME_LINK_STARTUP`, `NOP OUT` + `fDeviceInit`, **HS-G3 2-lane** (`gear=3/3`, `lanes=2/2`, `upmcrs=1`), GPT `"EFI PART"` (`boot_a` + `userdata`) read on LUN 2, and **8 MiB zero-copy `READ(10)` of `boot_a` (`"ANDROID!"`) in 9 ms (872 MiB/s)**
+- [ ] Stage 3b: `system.apfs` (iOS 16.5 `20F66`) + non-destructive 4 GiB `xnusys` carve from unencrypted `ext4` `userdata` → SpringBoard
+- [ ] Stage 3c: `tanzanite` hardware drivers — FocalTech FT3519T touch (`I2C 0x11e00000 @ 0x38`), Mali-G57 MC2 Valhall JM GPU (`0x13000000`), PMIC keys/battery (`MT6366/MT6358`), CONNSYS `connac1x`
 
 ## Usage
 

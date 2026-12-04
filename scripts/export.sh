@@ -6,9 +6,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UPSTREAM="${UPSTREAM:-$ROOT/xnu-kernel-mtk-helio}"
 PATCH="$ROOT/patches/0001-mt6789-header-v4-and-0x40000000-loader.patch"
 
-mkdir -p "$ROOT/soc" "$ROOT/devices/tanzanite" "$ROOT/patches"
+mkdir -p "$ROOT/soc" "$ROOT/devices/tanzanite" "$ROOT/loader" "$ROOT/patches"
 cp -f "$UPSTREAM/soc/mt6789.toml" "$ROOT/soc/mt6789.toml"
 cp -f "$UPSTREAM/devices/tanzanite/board.toml" "$ROOT/devices/tanzanite/board.toml"
+cp -f "$UPSTREAM/loader/ufs.h" "$ROOT/loader/ufs.h"
 git -C "$UPSTREAM" diff > "$PATCH"
 
-echo "exported soc/mt6789.toml, devices/tanzanite/board.toml, and $(basename "$PATCH") ($(wc -l < "$PATCH") lines)"
+echo "exported soc/mt6789.toml, devices/tanzanite/board.toml, loader/ufs.h, and $(basename "$PATCH") ($(wc -l < "$PATCH") lines)"

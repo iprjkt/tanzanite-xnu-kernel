@@ -1,3 +1,16 @@
+diff --git a/devices/_template/soc.toml b/devices/_template/soc.toml
+index 30853be..9bb5894 100644
+--- a/devices/_template/soc.toml
++++ b/devices/_template/soc.toml
+@@ -20,7 +20,7 @@ description = "MediaTek ... (MT0000)"
+ # The peripherals' blocks. A feature says which ones it needs (tools/boards.py status NAME).
+ [blocks]
+ # topckgen, infracfg_ao, gpio, spm, toprgu, apmixed, pwrap, keypad, scp_sram, scp_cfg, scp_clkctrl,
+-# ap_dma_btif_tx, i2c2, btif, i2c4, spi2, msdc0, msdc1, mipi_rx, mfgcfg, mali, mmsys, disp_mutex0,
++# ap_dma_btif_tx, i2c2, btif, i2c4, spi2, msdc0, msdc1, ufshci, mipi_rx, mfgcfg, mali, mmsys, disp_mutex0,
+ # smi_common, disp_ovl0, conn, conn_mcu, conn_hif_on, conn_top_misc_off, conn_wbg, conn_misc_on,
+ # camsys, smi_larb3, seninf, camsv0, camsv1: soc/mt6768.toml shows each with its node.
+ 
 diff --git a/loader/build.sh b/loader/build.sh
 index d85f104..fda6ca1 100755
 --- a/loader/build.sh
@@ -324,20 +337,36 @@ index 157be53..1991722 100644
  3:  wfe
      b       3b
 diff --git a/loader/mtkloader.c b/loader/mtkloader.c
-index 2ef85ec..8564958 100644
+index 2ef85ec..f84f437 100644
 --- a/loader/mtkloader.c
 +++ b/loader/mtkloader.c
-@@ -104,6 +104,9 @@ static const uint8_t core_order[HAKIOS_LOADER_CORE_ORDER_COUNT] = HAKIOS_LOADER_
+@@ -25,6 +25,12 @@
+ #include <stddef.h>
+ #include "mtkdbg.h"
+ #include "msdc.h"
++#if defined(HAKIOS_SOC_UFSHCI) || UFS_TEST
++#ifdef HAKIOS_SOC_UFSHCI
++#define UFS_BASE HAKIOS_SOC_UFSHCI
++#endif
++#include "ufs.h"
++#endif
+ #include "mtkspi.h"
+ #include "tcm.h"
+ #include "identity.h"
+@@ -104,6 +110,12 @@ static const uint8_t core_order[HAKIOS_LOADER_CORE_ORDER_COUNT] = HAKIOS_LOADER_
  #ifndef TIMER_PROBE
  #define TIMER_PROBE         0
  #endif
 +#ifndef STAGE2A_PROBE
 +#define STAGE2A_PROBE       0
 +#endif
++#ifndef UFS_TEST
++#define UFS_TEST            0
++#endif
  #ifndef MENU_DEFAULT_XNU
  #define MENU_DEFAULT_XNU    0
  #endif
-@@ -132,6 +135,9 @@ static const uint8_t core_order[HAKIOS_LOADER_CORE_ORDER_COUNT] = HAKIOS_LOADER_
+@@ -132,6 +144,9 @@ static const uint8_t core_order[HAKIOS_LOADER_CORE_ORDER_COUNT] = HAKIOS_LOADER_
  #ifndef XNU_ROOT_EMMC
  #define XNU_ROOT_EMMC       1
  #endif
@@ -347,7 +376,7 @@ index 2ef85ec..8564958 100644
  #if XNU_ROOT_EMMC
  #define XNU_ROOT_ARG        "rd=md0 emmc_root=1"     /* (rd=md0 for libignition's "ramdisk" boot) */
  #else
-@@ -416,7 +422,7 @@ static void display_find(void)
+@@ -416,7 +431,7 @@ static void display_find(void)
  
  	fb_base = LK_FB_BASE;
  	fb_pitch = LK_FB_PITCH;
@@ -356,7 +385,185 @@ index 2ef85ec..8564958 100644
  		fb_base = addr;
  		fb_pitch = pitch;
  	}
-@@ -1687,7 +1693,7 @@ static void rescue_log(void)
+@@ -476,7 +491,29 @@ static const struct payload_header *payload_find(void)
+ #define PAYLOAD_STAGE       (XNU_PHYS_BASE + XNU_MEM_SIZE - (256ULL << 20))
+ _Static_assert(XNU_MEM_SIZE > (512ULL << 20), "room at the top of the kernel's memory for a payload");
+ 
+-static uint8_t sector_buf[512] __attribute__((aligned(16)));
++#ifdef HAKIOS_SOC_UFSHCI
++#define FLASH_BLK_SIZE    UFS_BLOCK
++#define FLASH_CHUNK_BLKS  (UFS_MAX_XFER / UFS_BLOCK)
++static inline int flash_read(uint64_t lba, uint32_t count, void *dst)
++{
++	return ufs_read_blocks(UFS_LUN, (uint32_t)lba, count, dst);
++}
++static inline const char *flash_last_what(void) { return ufs_last.what; }
++static inline uint32_t flash_last_status(void) { return ufs_last.status; }
++static inline void flash_done(void) { ufs_restore(); }
++#else
++#define FLASH_BLK_SIZE    512u
++#define FLASH_CHUNK_BLKS  4096u   /* 2 MB at a time */
++static inline int flash_read(uint64_t lba, uint32_t count, void *dst)
++{
++	return msdc_read(lba, count, dst);
++}
++static inline const char *flash_last_what(void) { return msdc_last.what; }
++static inline uint32_t flash_last_status(void) { return msdc_last.status; }
++static inline void flash_done(void) { }
++#endif
++
++static uint8_t sector_buf[FLASH_BLK_SIZE] __attribute__((aligned(64)));
+ static int gpt_find(const char *name, uint64_t *lba, uint64_t *blocks);
+ 
+ static uint64_t fletcher64(const volatile uint32_t *w, uint64_t words)
+@@ -495,19 +532,19 @@ static const struct payload_header *payload_from_flash(void)
+ 	uint64_t lba, blocks;
+ 	volatile uint32_t *head = (volatile uint32_t *)sector_buf;
+ 
+-	if (!gpt_find(SYSTEM_PART, &lba, &blocks) || blocks * 512 < 2 * PAYLOAD_TAIL) {
++	if (!gpt_find(SYSTEM_PART, &lba, &blocks) || blocks * FLASH_BLK_SIZE < 2 * PAYLOAD_TAIL) {
+ 		out("payload: no " SYSTEM_PART " partition large enough\n");
+ 		return NULL;
+ 	}
+-	uint64_t at = lba + blocks - PAYLOAD_TAIL / 512;
+-	if (!msdc_read(at, 1, sector_buf)) {
++	uint64_t at = lba + blocks - PAYLOAD_TAIL / FLASH_BLK_SIZE;
++	if (!flash_read(at, 1, sector_buf)) {
+ 		out("payload: cannot read its header: ");
+-		out(msdc_last.what);
++		out(flash_last_what());
+ 		out("\n");
+ 		return NULL;
+ 	}
+ 	uint64_t size = head[2] | ((uint64_t)head[3] << 32), sum = head[4] | ((uint64_t)head[5] << 32);
+-	if (head[0] != PAYLOAD_FLASH_MAGIC || head[1] != 1 || size < 16 || size > PAYLOAD_TAIL - 512 || (size & 3)) {
++	if (head[0] != PAYLOAD_FLASH_MAGIC || head[1] != 1 || size < 16 || size > PAYLOAD_TAIL - FLASH_BLK_SIZE || (size & 3)) {
+ 		out("payload: none in the tail of " SYSTEM_PART " (tools/payload-flash.sh writes it)\n");
+ 		return NULL;
+ 	}
+@@ -518,16 +555,16 @@ static const struct payload_header *payload_from_flash(void)
+ 	out(": ");
+ 	uint64_t t0 = dbg_ticks();
+ 	for (uint64_t done = 0; done < size; ) {
+-		uint64_t left = (size - done + 511) / 512;
+-		uint32_t n = left > 4096 ? 4096 : (uint32_t)left;   /* 2 MB at a time */
++		uint64_t left = (size - done + FLASH_BLK_SIZE - 1) / FLASH_BLK_SIZE;
++		uint32_t n = left > FLASH_CHUNK_BLKS ? FLASH_CHUNK_BLKS : (uint32_t)left;
+ 
+-		if (!msdc_read(at + 1 + done / 512, n, (void *)(PAYLOAD_STAGE + done))) {
++		if (!flash_read(at + 1 + done / FLASH_BLK_SIZE, n, (void *)(PAYLOAD_STAGE + done))) {
+ 			out("failed: ");
+-			out(msdc_last.what);
++			out(flash_last_what());
+ 			out("\n");
+ 			return NULL;
+ 		}
+-		done += (uint64_t)n * 512;
++		done += (uint64_t)n * FLASH_BLK_SIZE;
+ 	}
+ 	out_dec((uint32_t)((dbg_ticks() - t0) * 1000 / dbg_freq()));
+ 	out(" ms; ");
+@@ -628,13 +665,12 @@ static uint64_t kva_to_pa(uint64_t va)
+  * so it lives in its own partition (tools/gpt-carve.py made "xnusys" out of the end of userdata)
+  * and is read into DRAM here. The payload's small root.apfs stays the second disk (md1).
+  */
+-static uint8_t gpt_entries[128 * 128] __attribute__((aligned(16)));
+-static uint8_t sector_buf[512] __attribute__((aligned(16)));
++static uint8_t gpt_entries[128 * 128] __attribute__((aligned(64)));
+ 
+ /* The partition's first block and length, by the name in the GPT. */
+ static int gpt_find(const char *name, uint64_t *lba, uint64_t *blocks)
+ {
+-	if (!msdc_read(1, 1, sector_buf)) {
++	if (!flash_read(1, 1, sector_buf)) {
+ 		return 0;
+ 	}
+ 	if (memcmp_n(sector_buf, "EFI PART", 8)) {
+@@ -647,7 +683,8 @@ static int gpt_find(const char *name, uint64_t *lba, uint64_t *blocks)
+ 	if (count > 128 || size != 128) {
+ 		return 0;
+ 	}
+-	if (!msdc_read(ent_lba, count * size / 512, gpt_entries)) {
++	uint32_t ent_blks = (count * size + FLASH_BLK_SIZE - 1u) / FLASH_BLK_SIZE;
++	if (!flash_read(ent_lba, ent_blks, gpt_entries)) {
+ 		return 0;
+ 	}
+ 	for (uint32_t i = 0; i < count; i++) {
+@@ -683,7 +720,7 @@ static uint64_t load_system_image(void)
+ 	out(SYSTEM_PART " at block ");
+ 	out_hex(lba);
+ 	out(", ");
+-	out_dec(blocks / 2048);
++	out_dec((blocks * FLASH_BLK_SIZE) >> 20);
+ 	out(" MB\n");
+ 
+ 	/*
+@@ -692,9 +729,9 @@ static uint64_t load_system_image(void)
+ 	 * back (the cryptexes come that way), so follow them until one does not begin with NXSB.
+ 	 */
+ 	for (uint64_t at = 0;;) {
+-		if (!msdc_read(lba + at / 512, 1, sector_buf)) {
++		if (!flash_read(lba + at / FLASH_BLK_SIZE, 1, sector_buf)) {
+ 			out("cannot read it: ");
+-			out(msdc_last.what);
++			out(flash_last_what());
+ 			out("\n");
+ 			return 0;
+ 		}
+@@ -704,7 +741,7 @@ static uint64_t load_system_image(void)
+ 		uint32_t bs = *(volatile uint32_t *)(sector_buf + 36);
+ 		uint64_t count = *(volatile uint64_t *)(sector_buf + 40);
+ 
+-		if (bs < 512 || bs > 65536 || count == 0 || count > blocks) {
++		if (bs < 512 || bs > 65536 || count == 0 || count * (uint64_t)bs > blocks * FLASH_BLK_SIZE) {
+ 			out("the APFS container at ");
+ 			out_dec(at / 1024 / 1024);
+ 			out(" MB says ");
+@@ -716,7 +753,7 @@ static uint64_t load_system_image(void)
+ 		}
+ 		at += count * bs;
+ 		size = at;
+-		if (at >= blocks * 512) {
++		if (at >= blocks * FLASH_BLK_SIZE) {
+ 			break;
+ 		}
+ 	}
+@@ -741,20 +778,20 @@ static uint64_t load_system_image(void)
+ 	out(": ");
+ 	uint32_t last_shown = 0;
+ 	while (done < size) {
+-		uint64_t left = (size - done + 511) / 512;
+-		uint32_t n = left > 4096 ? 4096 : (uint32_t)left;   /* 2 MB at a time */
++		uint64_t left = (size - done + FLASH_BLK_SIZE - 1) / FLASH_BLK_SIZE;
++		uint32_t n = left > FLASH_CHUNK_BLKS ? FLASH_CHUNK_BLKS : (uint32_t)left;
+ 
+-		if (!msdc_read(lba + done / 512, n, (void *)(SYSTEM_PA + done))) {
++		if (!flash_read(lba + done / FLASH_BLK_SIZE, n, (void *)(SYSTEM_PA + done))) {
+ 			out("\nfailed at ");
+ 			out_dec(done / 1024 / 1024);
+ 			out(" MB: ");
+-			out(msdc_last.what);
++			out(flash_last_what());
+ 			out(" status ");
+-			out_hex(msdc_last.status);
++			out_hex(flash_last_status());
+ 			out("\n");
+ 			return 0;
+ 		}
+-		done += (uint64_t)n * 512;
++		done += (uint64_t)n * FLASH_BLK_SIZE;
+ 		uint32_t pct = (uint32_t)(done * 100 / size);
+ 		if (pct >= last_shown + 10) {
+ 			last_shown = pct - pct % 10;
+@@ -768,6 +805,7 @@ static uint64_t load_system_image(void)
+ 	out(" s (");
+ 	out_dec(size / 1024 / (ms ? ms : 1) * 1000 / 1024);
+ 	out(" MB/s)\n");
++	flash_done();
+ 	return size;
+ }
+ 
+@@ -1687,7 +1725,7 @@ static void rescue_log(void)
  #define GICD_BASE   HAKIOS_SOC_GIC_DIST
  #define GICR_SGI    (HAKIOS_SOC_GIC_REDIST + 0x10000)
  
@@ -365,7 +572,7 @@ index 2ef85ec..8564958 100644
  static void gic_cpu_prepare(void)
  {
  	uint64_t sre, ctlr;
-@@ -1740,7 +1746,7 @@ static void gic_fix_eoimode(void)
+@@ -1740,7 +1778,7 @@ static void gic_fix_eoimode(void)
  	out("\n");
  }
  
@@ -374,7 +581,7 @@ index 2ef85ec..8564958 100644
  static int timer_try(int ppi, int virt)
  {
  	uint64_t f = dbg_freq(), now, grp;
-@@ -1884,6 +1890,7 @@ void watcher_main(void)
+@@ -1884,6 +1922,7 @@ void watcher_main(void)
  		dbg_dec(rd32(kva_to_pa(xsyms.log_len)));
  	}
  	/* Where the first core is: find its PMU in the cpu_dbgapb window, sample PMPCSR. */
@@ -382,7 +589,7 @@ index 2ef85ec..8564958 100644
  	{
  		const uint64_t win = HAKIOS_SOC_DEBUG_CORE0; /* cpu_dbgapb, core 0 */
  		uint64_t fb_saved = fbc.base, pmu = 0;
-@@ -1922,6 +1929,7 @@ void watcher_main(void)
+@@ -1922,6 +1961,7 @@ void watcher_main(void)
  		}
  		fbc.base = fb_saved;
  	}
@@ -390,7 +597,7 @@ index 2ef85ec..8564958 100644
  	/*
  	 * Is the virtual timer's PPI 27 even reaching the first core? GICR frame 0 is its
  	 * redistributor (SGI/PPI page at +0x10000); pending but not active means the GIC latched
-@@ -2061,8 +2069,8 @@ static uint32_t cpu_mhz(void)
+@@ -2061,8 +2101,8 @@ static uint32_t cpu_mhz(void)
  #define TOUCH_STAGE         HAKIOS_LOADER_SCRATCH
  
  /* The SPI clock mux as we found it, so that Android can be given it back that way. */
@@ -401,7 +608,7 @@ index 2ef85ec..8564958 100644
  
  /*
   * The controller keeps its firmware in RAM and loses it at every reset, so whoever boots the
-@@ -2370,7 +2378,7 @@ static void __attribute__((noreturn)) run_xnu(void)
+@@ -2370,7 +2410,7 @@ static void __attribute__((noreturn)) run_xnu(void)
  		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
  	}
  	/* and the big one off the flash, if it is there (with XNU_ROOT_EMMC the kernel reads it itself) */
@@ -410,7 +617,7 @@ index 2ef85ec..8564958 100644
  	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
  	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
  
-@@ -3468,6 +3476,112 @@ rails_off:
+@@ -3468,6 +3508,366 @@ rails_off:
  static const char cam_probe_flag[] = "HAKIOS:CAM-PROBE";
  #endif /* CAM_PROBE */
  
@@ -520,10 +727,264 @@ index 2ef85ec..8564958 100644
 +}
 +#endif /* STAGE2A_PROBE */
 +
++#if UFS_TEST
++
++static const char ufs_test_flag[] = "HAKIOS:UFS-TEST";
++
++static int ufs_utf16_eq(const volatile uint8_t *u16, const char *ascii)
++{
++	for (int i = 0; i < 36; i++) {
++		uint16_t ch = (uint16_t)u16[i * 2] | ((uint16_t)u16[i * 2 + 1] << 8);
++		if (ascii[i] == 0) {
++			return ch == 0;
++		}
++		if (ch != (uint16_t)(unsigned char)ascii[i]) {
++			return 0;
++		}
++	}
++	return 0;
++}
++
++static void ufs_self_test(void)
++{
++	uint8_t *buf = (uint8_t *)HAKIOS_LOADER_TEST_BUFFER; /* 0xa0000000, 64B aligned free DRAM */
++	uint8_t scsi_st = 0;
++
++	/* 20s WDT safety net in case anything ever stalls */
++	wr32(TOPRGU_LENGTH, ((20u * 32768u / 512u) << 5) | 0x8u);
++	wr32(TOPRGU_RESTART, TOPRGU_RESTART_KEY);
++	wr32(TOPRGU_MODE, TOPRGU_MODE_KEY | 0x1u);
++
++	out("[1/5] ufs_init @0x11270000 (SMC wake + UniPro + HS + fDeviceInit) ...\n");
++	int init_ok = ufs_init();
++	out("  SMC mtcmos=");
++	out_hex(ufs_diag_mtcmos0);
++	out("/");
++	out_hex(ufs_diag_mtcmos1);
++	out(" ref=");
++	out_hex(ufs_diag_ref_pre);
++	out("/");
++	out_hex(ufs_diag_ref_post);
++	out(" va09=");
++	out_hex(ufs_diag_va09);
++	out(" devpwr=");
++	out_hex(ufs_diag_devpwr);
++	out(" rst=");
++	out_hex(ufs_diag_rst_lo);
++	out("/");
++	out_hex(ufs_diag_rst_hi);
++	out("\n  UIC rst=");
++	out_dec(ufs_diag_reset_ok);
++	out(" en=");
++	out_dec(ufs_diag_enable_ok);
++	out(" link=");
++	out_dec(ufs_diag_link_ok);
++	out(" res=");
++	out_hex(ufs_diag_link_res);
++	out(" is=");
++	out_hex(ufs_diag_link_is);
++	out(" HCS=");
++	out_hex(ufs_diag_hcs_post);
++	out(" RSR=");
++	out_hex(ufs_diag_rsr_post);
++	out("\n  HS  ok=");
++	out_dec(ufs_diag_hs_ok);
++	out(" gear=");
++	out_dec(ufs_diag_hs_rx);
++	out("/");
++	out_dec(ufs_diag_hs_tx);
++	out(" lanes=");
++	out_dec(ufs_diag_hs_lrx);
++	out("/");
++	out_dec(ufs_diag_hs_ltx);
++	out(" upmcrs=");
++	out_hex(ufs_diag_hs_upmcrs);
++	out(" fDevInit=");
++	out_hex(ufs_diag_fdev_before);
++	out("/");
++	out_hex(ufs_diag_fdev_set_r23);
++	out("/");
++	out_hex(ufs_diag_fdev_after);
++	out(" tries=");
++	out_dec(ufs_diag_fdev_tries);
++	out(" UTRLBA=");
++	out_hex(ufs_saved_utrlba);
++	out("\n");
++	if (!init_ok) {
++		out("  FAIL: ");
++		out(ufs_last.what);
++		out(" st=");
++		out_hex(ufs_last.status);
++		out(" IS=");
++		out_hex(ufs_rd(UFS_IS));
++		out(" HCS=");
++		out_hex(ufs_rd(UFS_HCS));
++		out(" ERR(PHY/DL)=");
++		out_hex(ufs_rd(UFS_UIC_ERR_PHY));
++		out("/");
++		out_hex(ufs_rd(UFS_UIC_ERR_DL));
++		out("\n");
++		goto out_done;
++	}
++	out("  ufs_init OK! (NOP OUT + fDeviceInit passed)\n");
++
++	out("[2/5] NOP OUT + TEST UNIT READY on LUN 2 ...\n");
++	if (!ufs_nop_out()) {
++		out("  NOP_OUT FAIL: ");
++		out(ufs_last.what);
++		out(" st=");
++		out_hex(ufs_last.status);
++		out("\n");
++		goto out_done;
++	}
++	out("  NOP OUT OK!\n");
++	if (!ufs_tur(UFS_LUN, &scsi_st)) {
++		out("  TUR(LUN2) FAIL: ");
++		out(ufs_last.what);
++		out(" status=");
++		out_hex(ufs_last.status);
++		out("\n  resp[0..15]:");
++		for (int i = 0; i < 16; i++) {
++			out(" ");
++			out_hex(ufs_diag_last_resp[i]);
++		}
++		out("\n  resp[16..31]:");
++		for (int i = 16; i < 32; i++) {
++			out(" ");
++			out_hex(ufs_diag_last_resp[i]);
++		}
++		out("\n  sense[32..47]:");
++		for (int i = 32; i < 48; i++) {
++			out(" ");
++			out_hex(ufs_diag_last_resp[i]);
++		}
++		out("\n  Probing LUN 0..3:");
++		for (uint8_t l = 0; l < 4; l++) {
++			uint8_t s = 0xff;
++			int ok = ufs_tur(l, &s);
++			out(" L");
++			out_dec(l);
++			out("=");
++			out_dec(ok);
++			out("(r6=");
++			out_hex(ufs_diag_last_resp[6]);
++			out(",r7=");
++			out_hex(ufs_diag_last_resp[7]);
++			out(")");
++		}
++		out("\n");
++		/* Still attempt READ(10) LBA 1 to see device behavior */
++	} else {
++		out("  TUR OK! SCSI status=");
++		out_hex(scsi_st);
++		out("\n");
++	}
++
++	out("[3/5] READ(10) GPT header (LUN 2, LBA 1, 4 KiB) ...\n");
++	if (!ufs_read_blocks(UFS_LUN, 1u, 1u, buf)) {
++		out("  FAIL: ");
++		out(ufs_last.what);
++		out(" status=");
++		out_hex(ufs_last.status);
++		out("\n");
++		goto out_done;
++	}
++	out("  sig: |");
++	for (int i = 0; i < 8; i++) {
++		out_putc(buf[i] >= 0x20 && buf[i] < 0x7f ? (char)buf[i] : '.');
++	}
++	uint32_t num_parts = *(volatile uint32_t *)(buf + 80);
++	uint32_t part_sz = *(volatile uint32_t *)(buf + 84);
++	uint64_t part_lba = *(volatile uint64_t *)(buf + 72);
++	out("| part_lba=");
++	out_dec(part_lba);
++	out(" num=");
++	out_dec(num_parts);
++	out(" esz=");
++	out_dec(part_sz);
++	out("\n");
++
++	out("[4/5] Scanning GPT entries (LBA 2..5, 16 KiB) ...\n");
++	if (!ufs_read_blocks(UFS_LUN, (uint32_t)part_lba, 4u, buf)) {
++		out("  FAIL: ");
++		out(ufs_last.what);
++		out(" status=");
++		out_hex(ufs_last.status);
++		out("\n");
++		goto out_done;
++	}
++	uint64_t boot_a_lba = 0, boot_a_blks = 0;
++	int found_xnusys = 0;
++	for (uint32_t i = 0; i < num_parts && i < 128u; i++) {
++		const volatile uint8_t *e = buf + i * part_sz;
++		uint64_t flba = *(const volatile uint64_t *)(e + 32);
++		uint64_t llba = *(const volatile uint64_t *)(e + 40);
++		if (flba == 0 && llba == 0) {
++			continue;
++		}
++		if (ufs_utf16_eq(e + 56, "boot_a")) {
++			boot_a_lba = flba;
++			boot_a_blks = llba - flba + 1u;
++			out("  found boot_a   lba=");
++			out_dec(flba);
++			out(" (");
++			out_dec((boot_a_blks * 4096u) >> 20);
++			out(" MiB)\n");
++		} else if (ufs_utf16_eq(e + 56, "userdata")) {
++			out("  found userdata lba=");
++			out_dec(flba);
++			out("..");
++			out_dec(llba);
++			out(" (");
++			out_dec(((llba - flba + 1u) * 4096u) >> 20);
++			out(" MiB)\n");
++		} else if (ufs_utf16_eq(e + 56, "xnusys")) {
++			found_xnusys = 1;
++			out("  found xnusys   lba=");
++			out_dec(flba);
++			out(" (");
++			out_dec(((llba - flba + 1u) * 4096u) >> 20);
++			out(" MiB)\n");
++		}
++	}
++	if (!found_xnusys) {
++		out("  (no xnusys partition yet - expected before Stage 3b carve)\n");
++	}
++
++	if (boot_a_lba) {
++		out("[5/5] READ(10) boot_a magic + 8 MiB zero-copy speed test ...\n");
++		uint64_t t0 = dbg_ticks();
++		if (!ufs_read_blocks(UFS_LUN, (uint32_t)boot_a_lba, 2048u, buf)) { /* 2048 * 4K = 8 MiB */
++			out("  FAIL: ");
++			out(ufs_last.what);
++			out(" status=");
++			out_hex(ufs_last.status);
++			out("\n");
++			goto out_done;
++		}
++		uint64_t dt_us = (dbg_ticks() - t0) * 1000000ULL / dbg_freq();
++		out("  boot_a magic: |");
++		for (int i = 0; i < 8; i++) {
++			out_putc(buf[i] >= 0x20 && buf[i] < 0x7f ? (char)buf[i] : '.');
++		}
++		out("| 8 MiB in ");
++		out_dec(dt_us / 1000u);
++		out(" ms (");
++		out_dec(dt_us ? (8ULL * 1000000ULL / dt_us) : 0);
++		out(" MiB/s)\n");
++	}
++
++out_done:
++	ufs_restore();
++	wdt_disable();
++	out("== UFS self-test DONE (LK UTRLBA restored) ==\n");
++}
++#endif /* UFS_TEST */
++
  void mtkloader_main(uint64_t dtb)
  {
  	uint32_t mark = marker_get();
-@@ -3478,7 +3592,8 @@ void mtkloader_main(uint64_t dtb)
+@@ -3478,7 +3878,8 @@ void mtkloader_main(uint64_t dtb)
  	fbcon_init(fb_base, fb_pitch, 0, 1);
  
  	if (mark == MARK_DONE) {
@@ -533,10 +994,25 @@ index 2ef85ec..8564958 100644
  		chain_android();
  	}
  	if (mark == MARK_RUNNING) {
-@@ -3488,6 +3603,21 @@ void mtkloader_main(uint64_t dtb)
+@@ -3488,6 +3889,36 @@ void mtkloader_main(uint64_t dtb)
  	}
  
  	plog_reset();
++#if UFS_TEST
++	if (pmsg_take(ufs_test_flag, sizeof(ufs_test_flag) - 1)) {
++		fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
++		fbc.x = 0;
++		fbc.y = fbc.top = 0;
++		fbc.scale = 2;
++		fbc.fg = 0xff40ff40u;
++		out("== mtkloader: UFS test (" HAKIOS_BOARD_NAME ") ==\n");
++		fbc.scale = 1;
++		fbc.fg = 0xffffffffu;
++		ufs_self_test();
++		dbg_delay_ms(4000);
++	}
++	chain_android();
++#endif
 +#if STAGE2A_PROBE
 +	if (pmsg_take(stage2a_flag, sizeof(stage2a_flag) - 1)) {
 +		fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
@@ -685,3 +1161,16 @@ index 44dcef6..5f1cd7a 100644
      bl      loader_fault
  3:  wfe
      b       3b
+diff --git a/tools/boards.py b/tools/boards.py
+index d66e40d..7b50d85 100755
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -67,7 +67,7 @@ SOC_SCHEMA = {
+                  'psci': (('smc', 'hvc'), True), 'debug_core0': (A, False)},
+     'blocks': {key: (A, False) for key in (
+         'topckgen', 'infracfg_ao', 'gpio', 'spm', 'toprgu', 'apmixed', 'pwrap', 'keypad', 'scp_sram', 'scp_cfg',
+-        'scp_clkctrl', 'ap_dma_btif_tx', 'i2c2', 'btif', 'i2c4', 'spi2', 'msdc0', 'msdc1', 'mipi_rx', 'mfgcfg',
++        'scp_clkctrl', 'ap_dma_btif_tx', 'i2c2', 'btif', 'i2c4', 'spi2', 'msdc0', 'msdc1', 'ufshci', 'mipi_rx', 'mfgcfg',
+         'mali', 'mmsys', 'disp_mutex0', 'smi_common', 'disp_ovl0', 'conn', 'conn_mcu', 'conn_hif_on',
+         'conn_top_misc_off', 'conn_wbg', 'conn_misc_on', 'camsys', 'smi_larb3', 'seninf', 'camsv0', 'camsv1')},
+     'cpufreq': {'armpll_big_con1': (X, True), 'big_mhz': (D, True)},
