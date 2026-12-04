@@ -4,8 +4,11 @@ name = "tanzanite"
 description = "Xiaomi Redmi Note 14 4G (tanzanite)"
 soc = "mt6789"
 
-# Keep features empty until each driver is ported and verified step by step.
-features = []
+# Verified hardware drivers on tanzanite (MT6789):
+#   keys-mt6358:   MT6366 PWRKEY + HOMEKEY(VolUp) via MT6789 pwrap@10026000 + KP_MEM1(VolDown)
+#   battery-mt6358: MT6366 fuel gauge & BATADC (5350 mAh design)
+#   touch-ft3519t: FocalTech FT3519T (IC 0x5452) on I2C0 0x11e00000 @ 0x38
+features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t"]
 
 [loader]
 kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
@@ -48,8 +51,11 @@ emi_size = 0x500000
 wifi_dma = 0xbf000000
 wifi_dma_size = 0x600000
 
+[battery]
+design_uah = 5350000                # POWER_SUPPLY_CHARGE_FULL_DESIGN (o7_5500mah_33w)
+
 [boot]
 android_device = "tanzanite"
 cpus = 4
 seconds = 120
-bootargs = []
+bootargs = ["touchscreen=2", "buttons=2", "mtkbatt=1"]

@@ -11,10 +11,11 @@ if [ ! -d "$UPSTREAM/.git" ]; then
     exit 1
 fi
 
-mkdir -p "$UPSTREAM/soc" "$UPSTREAM/devices/tanzanite" "$UPSTREAM/loader"
+mkdir -p "$UPSTREAM/soc" "$UPSTREAM/devices/tanzanite" "$UPSTREAM/loader" "$UPSTREAM/kernel/overlay/bsd/dev"
 cp -f "$ROOT/soc/mt6789.toml" "$UPSTREAM/soc/mt6789.toml"
 cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.toml"
 [ -f "$ROOT/loader/ufs.h" ] && cp -f "$ROOT/loader/ufs.h" "$UPSTREAM/loader/ufs.h"
+[ -f "$ROOT/kernel/overlay/bsd/dev/mtk_fts.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_fts.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_fts.c"
 
 for p in "$ROOT"/patches/*.patch; do
     [ -f "$p" ] || continue

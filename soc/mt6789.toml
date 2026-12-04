@@ -18,6 +18,7 @@ psci = "smc"                        # /psci: arm,psci-1.0, method = smc
 topckgen = 0x10000000               # /soc/topckgen@10000000
 infracfg_ao = 0x10001000            # /soc/infracfg_ao@10001000
 gpio = 0x10005000                   # /soc/gpio@10005000
+eint = 0x1000b000                   # /soc/apirq@1000b000 (mediatek,mt6983-eint, 160 pins, 1:1)
 spm = 0x10006000                    # /soc/sleep@10006000 (/power-controller@10006000)
 toprgu = 0x10007000                 # /soc/watchdog@10007000 (mediatek,mt6789-wdt)
 apmixed = 0x1000c000                # /soc/apmixed@1000c000
@@ -32,6 +33,8 @@ spi2 = 0x11012000                   # /soc/spi2@11012000
 msdc0 = 0x11230000                  # /soc/mmc@11230000 (unused on UFS boards)
 msdc1 = 0x11240000                  # /soc/mmc@11240000 (microSD slot)
 ufshci = 0x11270000                 # /soc/ufshci@11270000 (mediatek,mt8183-ufshci, verified 872 MiB/s HS-G3 2-lane)
+i2c0 = 0x11e00000                   # /soc/i2c@11e00000 (mediatek,mt6983-i2c -> FocalTech FT3519T @ 0x38)
+imp_iic_wrap_w = 0x11e02000         # /syscon@11E02000 (impw_ap_clock_i2c0 gate)
 mfgcfg = 0x13fbf000                 # /syscon@13fbf000 (/soc/g3d_config@13fbf000)
 mali = 0x13000000                   # /soc/mali@13000000 (Mali-G57 MC2 r0p1 0x9093, Valhall v9 JM)
 mmsys = 0x14000000                  # /soc/dispsys_config@14000000
