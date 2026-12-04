@@ -8,7 +8,8 @@ soc = "mt6789"
 #   keys-mt6358:   MT6366 PWRKEY + HOMEKEY(VolUp) via MT6789 pwrap@10026000 + KP_MEM1(VolDown)
 #   battery-mt6358: MT6366 fuel gauge & BATADC (5350 mAh design)
 #   touch-ft3519t: FocalTech FT3519T (IC 0x5452) on I2C0 0x11e00000 @ 0x38
-features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t"]
+#   gpu-mali-g57:  Mali-G57 MC2 r0p1 (0x9093, Valhall JM) on 0x13000000 via MT6789 MFG0..3
+features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57"]
 
 [loader]
 kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
@@ -58,4 +59,4 @@ design_uah = 5350000                # POWER_SUPPLY_CHARGE_FULL_DESIGN (o7_5500ma
 android_device = "tanzanite"
 cpus = 4
 seconds = 120
-bootargs = ["touchscreen=2", "buttons=2", "mtkbatt=1"]
+bootargs = ["touchscreen=2", "buttons=2", "mtkbatt=1", "mali=1"]

@@ -50,10 +50,18 @@ index b08ae74..0216a6d 100644
  
  | Argument | What the source says |
 diff --git a/kernel/overlay/bsd/dev/hakios_board.h b/kernel/overlay/bsd/dev/hakios_board.h
-index e9ec216..0f60a98 100644
+index e9ec216..4d8bc29 100644
 --- a/kernel/overlay/bsd/dev/hakios_board.h
 +++ b/kernel/overlay/bsd/dev/hakios_board.h
-@@ -43,6 +43,7 @@ enum {
+@@ -35,6 +35,7 @@ enum {
+ 	HAKIOS_HAS_BATTERY_MT6358   = 1u << 4,  /* the MT6358's fuel gauge and BATADC; the cell is the board's [battery] (mtkbatt=1) */
+ 	HAKIOS_HAS_DISPLAY_OVL_FLIP = 1u << 5,  /* frames shown by pointing OVL0's layer 0 at a second picture inside LK's
+ 	                                         * framebuffer (MiniIOMobileFramebuffer.cpp, fb_flip=1) */
++	HAKIOS_HAS_GPU_MALI_G57     = 1u << 6,  /* a Mali-G57 MC2 (Valhall JM) in MT6789 MFG's power domains (mali=1) */
+ 	/*
+ 	 * Drivers of one part, wired the way one phone has it (the pins, the bus, the chip): a board lists
+ 	 * one only if it has that part wired that way. Asked for on any other board, the driver says so and
+@@ -43,6 +44,7 @@ enum {
  	HAKIOS_HAS_TOUCH_TD4160     = 1u << 8,  /* an OmniVision TD4160 (TouchComm) on SPI2, its pins bit-banged (touchscreen=2) */
  	HAKIOS_HAS_CONNSYS_MT6631   = 1u << 9,  /* CONNSYS with an MT6631: Wi-Fi and Bluetooth (connsys_step=N) */
  	HAKIOS_HAS_CAMERA_S5KJN1    = 1u << 10, /* a Samsung S5K JN1 on CSI through SENINF and CAMSV (mtkcam=1) */
@@ -61,7 +69,7 @@ index e9ec216..0f60a98 100644
  };
  
  struct hakios_board {
-@@ -60,9 +61,9 @@ struct hakios_board {
+@@ -60,9 +62,9 @@ struct hakios_board {
  
  	/* where the chip's blocks are (soc: [blocks]); 0: the SoC file does not say */
  	struct {
@@ -267,6 +275,317 @@ index 9bc4815..04073d4 100644
  
  		for (unsigned i = 0; i < 3; i++) {
  			struct key *k = &keys[i];
+diff --git a/kernel/overlay/bsd/dev/mtk_mali.c b/kernel/overlay/bsd/dev/mtk_mali.c
+index 8641f57..4e5ca24 100644
+--- a/kernel/overlay/bsd/dev/mtk_mali.c
++++ b/kernel/overlay/bsd/dev/mtk_mali.c
+@@ -43,13 +43,14 @@ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMali
+ #define TOPCKGEN_PHYS           ((vm_offset_t)hakios_board()->blocks.topckgen)
+ #define INFRACFG_PHYS           ((vm_offset_t)hakios_board()->blocks.infracfg_ao)
+ #define SPM_PHYS                ((vm_offset_t)hakios_board()->blocks.spm)
++#define PWRAP_PHYS              ((vm_offset_t)hakios_board()->blocks.pwrap)
+ #define MFGCFG_PHYS             ((vm_offset_t)hakios_board()->blocks.mfgcfg)
+ #define MALI_PHYS               ((vm_offset_t)hakios_board()->blocks.mali)
+ 
+ SYSCTL_DECL(_kern_hakios);
+ 
+-static vm_offset_t topckgen, infracfg, spm, mfgcfg, mali;
+-static uint32_t reached, gpu_id, shader_mask;
++static vm_offset_t topckgen, infracfg, spm, pwrap_base, mfgcfg, mali;
++static uint32_t reached, gpu_id, shader_mask, stack_mask;
+ 
+ SYSCTL_UINT(_kern_hakios, OID_AUTO, mali, CTLFLAG_RD | CTLFLAG_LOCKED, &reached, 0,
+     "how far the Mali came up: 6 is a job run through page tables");
+@@ -280,26 +281,100 @@ static const struct {
+ 	{ "MFG_CORE1", 0x310, 1u << 13, true },
+ };
+ 
++/* MT6789 SPM MFG domains (verified from mtk_gpufreq_mt6789.ko) */
++#define PWR89_STATUS        0x16c
++#define PWR89_STATUS_2ND    0x170
++static const struct {
++	const char *name;
++	uint32_t con, status;
++	bool sram;
++} domains_mt6789[4] = {
++	{ "MFG0", 0x308, 1u << 2, true },
++	{ "MFG1", 0x30c, 1u << 3, true },
++	{ "MFG2", 0x310, 1u << 4, true },
++	{ "MFG3", 0x314, 1u << 5, true },
++};
++
++/* MT6789 PMIC wrapper (0x10026000) for MT6366 buck_vgpu & ldo_vsram_gpu */
++#define PWRAP89_WACS2_CMD       0x880
++#define PWRAP89_WACS2_WDATA     0x884
++#define PWRAP89_WACS2_RDATA     0x894
++#define PWRAP89_WACS2_VLDCLR    0x8a4
++#define PWRAP89_WACS2_STATUS    0x8a8
++#define PWRAP89_FSM(r)          (((r) >> 1) & 7u)
++#define MT6366_BUCK_VGPU_EN     0x1508u
++#define MT6366_BUCK_VGPU_VSEL   0x1526u
++#define MT6366_LDO_VSRAM_GPU_EN 0x1bc8u
++#define MT6366_LDO_VSRAM_GPU_VSEL 0x1bf4u
++
+ static bool
+-domain_on(unsigned i)
++pwrap89_wait(uint32_t state)
+ {
+-	uint32_t con = domains[i].con, bit = domains[i].status;
++	for (uint32_t spin = 0; spin < 200000; spin++) {
++		if (PWRAP89_FSM(rd(pwrap_base, PWRAP89_WACS2_STATUS)) == state) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++pmic89_read(uint32_t reg, uint16_t *val)
++{
++	bool ok = false;
++
++	mtk_pwrap_lock();
++	if (pwrap89_wait(0)) {
++		wr(pwrap_base, PWRAP89_WACS2_CMD, reg);
++		if (pwrap89_wait(6)) {
++			*val = (uint16_t)rd(pwrap_base, PWRAP89_WACS2_RDATA);
++			wr(pwrap_base, PWRAP89_WACS2_VLDCLR, 1u);
++			ok = true;
++		}
++	}
++	mtk_pwrap_unlock();
++	return ok;
++}
++
++static bool
++pmic89_write(uint32_t reg, uint16_t val)
++{
++	bool ok = false;
++
++	mtk_pwrap_lock();
++	if (pwrap89_wait(0)) {
++		wr(pwrap_base, PWRAP89_WACS2_WDATA, val);
++		wr(pwrap_base, PWRAP89_WACS2_CMD, (1u << 31) | reg);
++		ok = pwrap89_wait(0);
++	}
++	mtk_pwrap_unlock();
++	return ok;
++}
+ 
++static bool
++domain_on_at(uint32_t st1, uint32_t st2, uint32_t con, uint32_t bit, bool sram)
++{
+ 	wr(spm, con, rd(spm, con) | PWR_ON);
+ 	wr(spm, con, rd(spm, con) | PWR_ON_2ND);
+-	if (!wait_for(spm, PWR_STATUS, bit, bit, 20) || !wait_for(spm, PWR_STATUS_2ND, bit, bit, 20)) {
++	if (!wait_for(spm, st1, bit, bit, 20) || !wait_for(spm, st2, bit, bit, 20)) {
+ 		return false;
+ 	}
+ 	wr(spm, con, rd(spm, con) & ~PWR_CLK_DIS);
+ 	wr(spm, con, rd(spm, con) & ~PWR_ISO);
+ 	wr(spm, con, rd(spm, con) | PWR_RST_B);
+-	if (domains[i].sram) {
++	if (sram) {
+ 		wr(spm, con, rd(spm, con) & ~PWR_SRAM_PDN);
+ 		return wait_for(spm, con, PWR_SRAM_ACK, 0, 20);
+ 	}
+ 	return true;
+ }
+ 
++static bool
++domain_on(unsigned i)
++{
++	return domain_on_at(PWR_STATUS, PWR_STATUS_2ND, domains[i].con, domains[i].status, domains[i].sram);
++}
++
+ /* ---- the GPU's registers (Linux drivers/gpu/drm/panfrost/panfrost_regs.h) ---- */
+ 
+ #define GPU_ID              0x000
+@@ -316,6 +391,9 @@ domain_on(unsigned i)
+ #define SHADER_PWRON        0x180
+ #define TILER_PWRON         0x190
+ #define L2_PWRON            0x1a0
++#define STACK_PRESENT       0xe00
++#define STACK_READY         0xe10
++#define STACK_PWRON         0xe20
+ #define IRQ_RESET_COMPLETED (1u << 8)
+ 
+ #define JOB_INT_RAWSTAT     0x1000
+@@ -513,39 +591,109 @@ first_jobs(void)
+ static void
+ mali_up(void)
+ {
+-	uint32_t shaders, tiler, l2;
++	uint32_t shaders, tiler, l2, stacks;
++	bool g57 = hakios_board_has(HAKIOS_HAS_GPU_MALI_G57);
+ 
+ 	topckgen = ml_io_map(TOPCKGEN_PHYS, 0x1000);
+ 	infracfg = ml_io_map(INFRACFG_PHYS, 0x1000);
+ 	spm = ml_io_map(SPM_PHYS, 0x1000);
+ 
+-	/* 1: the clock; 2: power */
+-	wr(topckgen, 0x58, 3u | (1u << 7));     /* CLK_CFG_1_CLR: mfg_sel's source and its gate */
+-	wr(topckgen, 0x54, 2u);                 /* CLK_CFG_1_SET: syspll_d3 */
+-	reached = 1;
+-	for (unsigned i = 0; i < 4; i++) {
+-		if (!domain_on(i)) {
+-			printf("mali: power domain %s did not come up (status %#x)\n", domains[i].name, rd(spm, PWR_STATUS));
+-			return;
++	if (g57) {
++		/* MT6789 exact bring-up sequence from mtk_gpufreq_mt6789.ko */
++		uint16_t vsram_en = 0, vsram_sel = 0, vgpu_en = 0, vgpu_sel = 0;
++
++		pwrap_base = ml_io_map(PWRAP_PHYS, 0x1000);
++		(void)pmic89_read(MT6366_LDO_VSRAM_GPU_EN, &vsram_en);
++		(void)pmic89_read(MT6366_LDO_VSRAM_GPU_VSEL, &vsram_sel);
++		(void)pmic89_read(MT6366_BUCK_VGPU_EN, &vgpu_en);
++		(void)pmic89_read(MT6366_BUCK_VGPU_VSEL, &vgpu_sel);
++		printf("mali: pmic pre: vsram_gpu en=%#x vsel=%#x, vgpu en=%#x vsel=%#x\n",
++		    vsram_en, vsram_sel, vgpu_en, vgpu_sel);
++		if ((vsram_en & 1u) == 0) {
++			(void)pmic89_write(MT6366_LDO_VSRAM_GPU_EN, vsram_en | 1u);
++			delay(200);
+ 		}
+-		if (i == 1) {
+-			wr(infracfg, 0x2a4, (1u << 21) | (1u << 22));   /* bus protection, released */
+-			wr(infracfg, 0x2a4, 1u << 25);
++		if ((vgpu_en & 1u) == 0) {
++			(void)pmic89_write(MT6366_BUCK_VGPU_EN, vgpu_en | 1u);
++			delay(200);
+ 		}
+-	}
+-	reached = 2;
+ 
+-	/* 3: inside the block, which now has power and a bus */
+-	mfgcfg = ml_io_map(MFGCFG_PHYS, 0x1000);
+-	mali = ml_io_map(MALI_PHYS, 0x4000);
+-	wr(mfgcfg, 0x008, 1u);                  /* MFG_CG_CLR: BG3D runs */
+-	reached = 3;
++		/* MFG0 then MFG1 + infracfg_ao bus protection release */
++		for (unsigned i = 0; i < 2; i++) {
++			if (!domain_on_at(PWR89_STATUS, PWR89_STATUS_2ND, domains_mt6789[i].con,
++			    domains_mt6789[i].status, domains_mt6789[i].sram)) {
++				printf("mali: power domain %s did not come up (status %#x)\n",
++				    domains_mt6789[i].name, rd(spm, PWR89_STATUS));
++				return;
++			}
++			if (i == 1) {
++				wr(infracfg, 0x718, 0x00000080u);
++				wr(infracfg, 0x2a4, 0x00600000u);
++				wr(infracfg, 0x718, 0x00000060u);
++				wr(infracfg, 0x2ac, 0x00200000u);
++			}
++		}
++
++		/* mfg_ref_sel (CLK_CFG_4 @ 0x50): ungate (bit 23), select parent 2 (mainpll_d6 = 364 MHz),
++		 * and keep mfg_pll_sel (bit 18) on mfg_ref_ck (0) */
++		wr(topckgen, 0x58, (3u << 16) | (1u << 18) | (1u << 23));
++		wr(topckgen, 0x54, (2u << 16));
++		wr(topckgen, 0x04, (1u << 18));
++		delay(10);
++		reached = 1;
++
++		/* MFG2 & MFG3 (shader core domains) */
++		for (unsigned i = 2; i < 4; i++) {
++			if (!domain_on_at(PWR89_STATUS, PWR89_STATUS_2ND, domains_mt6789[i].con,
++			    domains_mt6789[i].status, domains_mt6789[i].sram)) {
++				printf("mali: power domain %s did not come up (status %#x)\n",
++				    domains_mt6789[i].name, rd(spm, PWR89_STATUS));
++				return;
++			}
++		}
++		reached = 2;
++
++		/* 3: MFG_TOP_CONFIG (0x13fbf000): ungate BG3D + external CG init */
++		mfgcfg = ml_io_map(MFGCFG_PHYS, 0x1000);
++		mali = ml_io_map(MALI_PHYS, 0x4000);
++		wr(mfgcfg, 0x008, 1u); /* MFG_CG_CLR: subsys_bg3d */
++		wr(mfgcfg, 0x020, rd(mfgcfg, 0x020) | 0x03c00000u);
++		wr(mfgcfg, 0x0b0, rd(mfgcfg, 0x0b0) & ~0x00000600u);
++		wr(mfgcfg, 0x0b4, rd(mfgcfg, 0x0b4) | 0x00000010u);
++		wr(mfgcfg, 0x0b0, (rd(mfgcfg, 0x0b0) & ~0x00000100u) | 0x00080000u);
++		wr(mfgcfg, 0x024, rd(mfgcfg, 0x024) | 0x00000001u);
++		wr(mfgcfg, 0xf60, rd(mfgcfg, 0xf60) | 0x00000001u);
++		reached = 3;
++	} else {
++		/* 1: the clock; 2: power (MT6768 Mali-G52) */
++		wr(topckgen, 0x58, 3u | (1u << 7));     /* CLK_CFG_1_CLR: mfg_sel's source and its gate */
++		wr(topckgen, 0x54, 2u);                 /* CLK_CFG_1_SET: syspll_d3 */
++		reached = 1;
++		for (unsigned i = 0; i < 4; i++) {
++			if (!domain_on(i)) {
++				printf("mali: power domain %s did not come up (status %#x)\n", domains[i].name, rd(spm, PWR_STATUS));
++				return;
++			}
++			if (i == 1) {
++				wr(infracfg, 0x2a4, (1u << 21) | (1u << 22));   /* bus protection, released */
++				wr(infracfg, 0x2a4, 1u << 25);
++			}
++		}
++		reached = 2;
++
++		/* 3: inside the block, which now has power and a bus */
++		mfgcfg = ml_io_map(MFGCFG_PHYS, 0x1000);
++		mali = ml_io_map(MALI_PHYS, 0x4000);
++		wr(mfgcfg, 0x008, 1u);                  /* MFG_CG_CLR: BG3D runs */
++		reached = 3;
++	}
+ 
+ 	/* 4: the GPU itself */
+ 	gpu_id = rd(mali, GPU_ID);
+ 	shaders = shader_mask = rd(mali, SHADER_PRESENT);
+ 	tiler = rd(mali, TILER_PRESENT);
+ 	l2 = rd(mali, L2_PRESENT);
++	stacks = stack_mask = rd(mali, STACK_PRESENT);
+ 	wr(mali, GPU_INT_MASK, 0);
+ 	wr(mali, GPU_INT_CLEAR, 0xffffffffu);
+ 	wr(mali, GPU_CMD, 1);                   /* soft reset */
+@@ -557,15 +705,20 @@ mali_up(void)
+ 	wr(mali, L2_PWRON, l2);
+ 	wr(mali, TILER_PWRON, tiler);
+ 	wr(mali, SHADER_PWRON, shaders);
++	if (stacks != 0) {
++		wr(mali, STACK_PWRON, stacks);
++	}
+ 	if (!wait_for(mali, L2_READY, l2, l2, 50) || !wait_for(mali, TILER_READY, tiler, tiler, 50) ||
+-	    !wait_for(mali, SHADER_READY, shaders, shaders, 50)) {
+-		printf("mali: GPU_ID %#x, but its cores did not all power up (shaders ready %#x)\n", gpu_id,
+-		    rd(mali, SHADER_READY));
++	    !wait_for(mali, SHADER_READY, shaders, shaders, 50) ||
++	    (stacks != 0 && !wait_for(mali, STACK_READY, stacks, stacks, 50))) {
++		printf("mali: GPU_ID %#x, but its cores did not all power up (shaders ready %#x, stack %#x)\n", gpu_id,
++		    rd(mali, SHADER_READY), rd(mali, STACK_READY));
+ 		return;
+ 	}
+ 	reached = 4;
+-	printf("mali: GPU_ID %#x (Mali-G52 r%up%u), shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
+-	    (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff, shaders, tiler, l2);
++	printf("mali: GPU_ID %#x (Mali-%s r%up%u), shader %#x, tiler %#x, L2 %#x, stack %#x, MMU %#x, core %#x: all powered\n",
++	    gpu_id, (gpu_id >> 16) == 0x9093 ? "G57" : "G52", (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff,
++	    shaders, tiler, l2, stacks, rd(mali, 0x014), rd(mali, 0x008));
+ 
+ 	/* 5: something for it to do */
+ 	switch (first_jobs()) {
+@@ -941,6 +1094,9 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+ 		wr(mali, L2_PWRON, rd(mali, L2_PRESENT));
+ 		wr(mali, TILER_PWRON, rd(mali, TILER_PRESENT));
+ 		wr(mali, SHADER_PWRON, shader_mask);
++		if (stack_mask != 0) {
++			wr(mali, STACK_PWRON, stack_mask);
++		}
+ 		(void)wait_for(mali, SHADER_READY, shader_mask, shader_mask, 50);
+ 		as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
+ 		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
+@@ -1141,7 +1297,8 @@ mtk_mali_init(void)
+ 	if (!PE_parse_boot_argn("mali", &on, sizeof(on)) || on == 0) {
+ 		return;
+ 	}
+-	if (!hakios_board_wants(HAKIOS_HAS_GPU_MALI_G52, "mali=1")) {
++	if (!hakios_board_has(HAKIOS_HAS_GPU_MALI_G52) && !hakios_board_has(HAKIOS_HAS_GPU_MALI_G57)) {
++		(void)hakios_board_wants(HAKIOS_HAS_GPU_MALI_G52, "mali=1");
+ 		return;
+ 	}
+ 	if (kernel_thread_start(mali_thread, NULL, &thread) == KERN_SUCCESS) {
 diff --git a/kernel/overlay/bsd/dev/mtk_tcm.c b/kernel/overlay/bsd/dev/mtk_tcm.c
 index 810e71c..83e2d96 100644
 --- a/kernel/overlay/bsd/dev/mtk_tcm.c
@@ -1704,7 +2023,7 @@ index 40cce2f..95db427 100644
  #undef STUB
  
 diff --git a/tools/boards.py b/tools/boards.py
-index d66e40d..b6e340a 100755
+index d66e40d..fd125f7 100755
 --- a/tools/boards.py
 +++ b/tools/boards.py
 @@ -66,8 +66,8 @@ SOC_SCHEMA = {
@@ -1718,15 +2037,18 @@ index d66e40d..b6e340a 100755
          'mali', 'mmsys', 'disp_mutex0', 'smi_common', 'disp_ovl0', 'conn', 'conn_mcu', 'conn_hif_on',
          'conn_top_misc_off', 'conn_wbg', 'conn_misc_on', 'camsys', 'smi_larb3', 'seninf', 'camsv0', 'camsv1')},
      'cpufreq': {'armpll_big_con1': (X, True), 'big_mhz': (D, True)},
-@@ -92,6 +92,7 @@ BOARD_SCHEMA = {
+@@ -92,8 +92,10 @@ BOARD_SCHEMA = {
  FEATURE_BLOCKS = {
      'emmc-msdc': ('msdc0',),
      'touch-td4160': ('spi2', 'gpio'),
 +    'touch-ft3519t': ('i2c0', 'imp_iic_wrap_w', 'gpio', 'eint'),
      'keys-mt6358': ('keypad', 'pwrap', 'apmixed', 'topckgen'),
      'gpu-mali-g52': ('topckgen', 'infracfg_ao', 'spm', 'mfgcfg', 'mali'),
++    'gpu-mali-g57': ('topckgen', 'infracfg_ao', 'spm', 'pwrap', 'mfgcfg', 'mali'),
      'connsys-mt6631': ('spm', 'pwrap', 'gpio', 'toprgu', 'infracfg_ao', 'btif', 'ap_dma_btif_tx', 'conn', 'conn_mcu',
-@@ -103,10 +104,11 @@ FEATURE_BLOCKS = {
+                        'conn_hif_on', 'conn_top_misc_off', 'conn_wbg', 'conn_misc_on'),
+     'scp-sensors': ('scp_sram', 'scp_cfg', 'scp_clkctrl', 'topckgen', 'infracfg_ao'),
+@@ -103,12 +105,14 @@ FEATURE_BLOCKS = {
      'display-ovl-flip': ('disp_ovl0',),
  }
  FEATURE_SECTIONS = {'battery-mt6358': ('battery',), 'connsys-mt6631': ('connsys',), 'display-ovl-flip': ('display',),
@@ -1738,4 +2060,7 @@ index d66e40d..b6e340a 100755
 +    'touch-ft3519t': 'touchscreen=2',
      'keys-mt6358': 'buttons=2; mtk_cpufreq=1 looks at the clocks, =2 raises them; mali_mhz=N',
      'gpu-mali-g52': 'mali=1',
++    'gpu-mali-g57': 'mali=1',
      'connsys-mt6631': 'connsys_step=N, steps 1 and 2 only read; connsys_bt=1',
+     'scp-sensors': 'scp_step=N, step 1 only reads',
+     'camera-s5kjn1': 'mtkcam=1',
