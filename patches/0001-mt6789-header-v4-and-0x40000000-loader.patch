@@ -324,10 +324,57 @@ index 157be53..1991722 100644
  3:  wfe
      b       3b
 diff --git a/loader/mtkloader.c b/loader/mtkloader.c
-index 2ef85ec..76ae337 100644
+index 2ef85ec..8564958 100644
 --- a/loader/mtkloader.c
 +++ b/loader/mtkloader.c
-@@ -1884,6 +1884,7 @@ void watcher_main(void)
+@@ -104,6 +104,9 @@ static const uint8_t core_order[HAKIOS_LOADER_CORE_ORDER_COUNT] = HAKIOS_LOADER_
+ #ifndef TIMER_PROBE
+ #define TIMER_PROBE         0
+ #endif
++#ifndef STAGE2A_PROBE
++#define STAGE2A_PROBE       0
++#endif
+ #ifndef MENU_DEFAULT_XNU
+ #define MENU_DEFAULT_XNU    0
+ #endif
+@@ -132,6 +135,9 @@ static const uint8_t core_order[HAKIOS_LOADER_CORE_ORDER_COUNT] = HAKIOS_LOADER_
+ #ifndef XNU_ROOT_EMMC
+ #define XNU_ROOT_EMMC       1
+ #endif
++#ifndef XNU_SYSTEM_IMAGE
++#define XNU_SYSTEM_IMAGE    1
++#endif
+ #if XNU_ROOT_EMMC
+ #define XNU_ROOT_ARG        "rd=md0 emmc_root=1"     /* (rd=md0 for libignition's "ramdisk" boot) */
+ #else
+@@ -416,7 +422,7 @@ static void display_find(void)
+ 
+ 	fb_base = LK_FB_BASE;
+ 	fb_pitch = LK_FB_PITCH;
+-	if (addr >= LK_FB_BASE && addr < LK_FB_BASE + LK_FB_SIZE && pitch >= PANEL_W * 4 && pitch <= 4096) {
++	if (addr >= LK_FB_BASE && addr < LK_FB_BASE + LK_FB_SIZE && pitch >= PANEL_W * 4 && pitch <= 8192) {
+ 		fb_base = addr;
+ 		fb_pitch = pitch;
+ 	}
+@@ -1687,7 +1693,7 @@ static void rescue_log(void)
+ #define GICD_BASE   HAKIOS_SOC_GIC_DIST
+ #define GICR_SGI    (HAKIOS_SOC_GIC_REDIST + 0x10000)
+ 
+-#if TIMER_PROBE
++#if TIMER_PROBE || STAGE2A_PROBE
+ static void gic_cpu_prepare(void)
+ {
+ 	uint64_t sre, ctlr;
+@@ -1740,7 +1746,7 @@ static void gic_fix_eoimode(void)
+ 	out("\n");
+ }
+ 
+-#if TIMER_PROBE
++#if TIMER_PROBE || STAGE2A_PROBE
+ static int timer_try(int ppi, int virt)
+ {
+ 	uint64_t f = dbg_freq(), now, grp;
+@@ -1884,6 +1890,7 @@ void watcher_main(void)
  		dbg_dec(rd32(kva_to_pa(xsyms.log_len)));
  	}
  	/* Where the first core is: find its PMU in the cpu_dbgapb window, sample PMPCSR. */
@@ -335,7 +382,7 @@ index 2ef85ec..76ae337 100644
  	{
  		const uint64_t win = HAKIOS_SOC_DEBUG_CORE0; /* cpu_dbgapb, core 0 */
  		uint64_t fb_saved = fbc.base, pmu = 0;
-@@ -1922,6 +1923,7 @@ void watcher_main(void)
+@@ -1922,6 +1929,7 @@ void watcher_main(void)
  		}
  		fbc.base = fb_saved;
  	}
@@ -343,7 +390,7 @@ index 2ef85ec..76ae337 100644
  	/*
  	 * Is the virtual timer's PPI 27 even reaching the first core? GICR frame 0 is its
  	 * redistributor (SGI/PPI page at +0x10000); pending but not active means the GIC latched
-@@ -2061,8 +2063,8 @@ static uint32_t cpu_mhz(void)
+@@ -2061,8 +2069,8 @@ static uint32_t cpu_mhz(void)
  #define TOUCH_STAGE         HAKIOS_LOADER_SCRATCH
  
  /* The SPI clock mux as we found it, so that Android can be given it back that way. */
@@ -354,8 +401,162 @@ index 2ef85ec..76ae337 100644
  
  /*
   * The controller keeps its firmware in RAM and loses it at every reset, so whoever boots the
+@@ -2370,7 +2378,7 @@ static void __attribute__((noreturn)) run_xnu(void)
+ 		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
+ 	}
+ 	/* and the big one off the flash, if it is there (with XNU_ROOT_EMMC the kernel reads it itself) */
+-	uint64_t sys_size = XNU_ROOT_EMMC ? 0 : load_system_image();
++	uint64_t sys_size = (XNU_ROOT_EMMC || !XNU_SYSTEM_IMAGE) ? 0 : load_system_image();
+ 	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
+ 	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+ 
+@@ -3468,6 +3476,112 @@ rails_off:
+ static const char cam_probe_flag[] = "HAKIOS:CAM-PROBE";
+ #endif /* CAM_PROBE */
+ 
++#if STAGE2A_PROBE
++static const char stage2a_flag[] = "HAKIOS:STAGE2A";
++
++static void stage2a_probe(void)
++{
++	uint64_t mpidr, el;
++	__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
++	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
++	out("EL");
++	out_dec((el >> 2) & 3);
++	out(" MPIDR=");
++	out_hex(mpidr);
++	out(" CNTFRQ=");
++	out_dec(dbg_freq());
++	out(" fb=");
++	out_hex(fb_base);
++	out(" pitch=");
++	out_dec(fb_pitch);
++	out("\n");
++
++	/* 1. Display overlay probe (read-only): OVL0 (0x14005000), OVL0_2L (0x14006000), RDMA0 (0x14007000) */
++	out("[1/3] Display OVL/RDMA probe:\n");
++	{
++		static const struct { const char *name; uint64_t base; } ovls[] = {
++			{ "OVL0   ", OVL0_BASE },
++			{ "OVL0_2L", OVL0_BASE + 0x1000ULL },
++		};
++		for (unsigned i = 0; i < 2; i++) {
++			uint64_t b = ovls[i].base;
++			out("  ");
++			out(ovls[i].name);
++			out(" @");
++			out_hex(b);
++			out(" EN=");
++			out_hex(rd32(b + 0x00c));
++			out(" SRC_CON=");
++			out_hex(rd32(b + 0x02c));
++			out(" L0_CON=");
++			out_hex(rd32(b + 0x030));
++			out(" L0_PITCH=");
++			out_hex(rd32(b + 0x044));
++			out(" L0_ADDR=");
++			out_hex(rd32(b + 0xf40));
++			out("\n");
++		}
++		uint64_t rdma = OVL0_BASE + 0x2000ULL;
++		out("  RDMA0   @");
++		out_hex(rdma);
++		out(" GCON=");
++		out_hex(rd32(rdma + 0x010));
++		out(" MEM_CON=");
++		out_hex(rd32(rdma + 0x024));
++		out(" PITCH=");
++		out_hex(rd32(rdma + 0x02c));
++		out(" ADDR=");
++		out_hex(rd32(rdma + 0xf00));
++		out("\n");
++	}
++
++	/* 2. GICv3 Timer Probe (PPI 27 virtual + PPI 30 physical + EOImode) */
++	out("[2/3] GICv3 Timer probe:\n");
++	out("  GICD_CTLR=");
++	out_hex(rd32(GICD_BASE + 0x000));
++	out(" GICR_CTLR=");
++	out_hex(rd32(HAKIOS_SOC_GIC_REDIST + 0x000));
++	out(" GICR_WAKER=");
++	out_hex(rd32(HAKIOS_SOC_GIC_REDIST + 0x014));
++	out("\n");
++	timer_probe();
++
++	/* 3. UFSHCI read-only state probe (0x11270000) with 15s WDT safety net */
++	out("[3/3] UFSHCI @0x11270000 read-only probe:\n");
++	wr32(TOPRGU_LENGTH, ((15u * 32768u / 512u) << 5) | 0x8u);
++	wr32(TOPRGU_RESTART, TOPRGU_RESTART_KEY);
++	wr32(TOPRGU_MODE, TOPRGU_MODE_KEY | 0x1u);
++	{
++		const uint64_t ufs = 0x11270000ULL;
++		out("  CAP=");
++		out_hex(rd32(ufs + 0x00));
++		out(" VER=");
++		out_hex(rd32(ufs + 0x08));
++		out(" IS=");
++		out_hex(rd32(ufs + 0x20));
++		out(" HCS=");
++		out_hex(rd32(ufs + 0x30));
++		out(" HCE=");
++		out_hex(rd32(ufs + 0x34));
++		out("\n  UTRLBA=");
++		out_hex(rd32(ufs + 0x50));
++		out(" UTRLBAU=");
++		out_hex(rd32(ufs + 0x54));
++		out(" UTRLRSR=");
++		out_hex(rd32(ufs + 0x60));
++		out(" UTMRLBA=");
++		out_hex(rd32(ufs + 0x70));
++		out("\n  MTK_XOUFS=");
++		out_hex(rd32(ufs + 0x140));
++		out(" MTK_REFCLK=");
++		out_hex(rd32(ufs + 0x144));
++		out("\n");
++	}
++	wdt_disable();
++	out("== Stage 2a probe DONE ==\n");
++}
++#endif /* STAGE2A_PROBE */
++
+ void mtkloader_main(uint64_t dtb)
+ {
+ 	uint32_t mark = marker_get();
+@@ -3478,7 +3592,8 @@ void mtkloader_main(uint64_t dtb)
+ 	fbcon_init(fb_base, fb_pitch, 0, 1);
+ 
+ 	if (mark == MARK_DONE) {
+-		/* XNU's log was saved when it came back; leave ramoops as it is. */
++		/* XNU's log was saved when it came back; clear marker and leave ramoops as it is. */
++		marker_set(0);
+ 		chain_android();
+ 	}
+ 	if (mark == MARK_RUNNING) {
+@@ -3488,6 +3603,21 @@ void mtkloader_main(uint64_t dtb)
+ 	}
+ 
+ 	plog_reset();
++#if STAGE2A_PROBE
++	if (pmsg_take(stage2a_flag, sizeof(stage2a_flag) - 1)) {
++		fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
++		fbc.x = 0;
++		fbc.y = fbc.top = 0;
++		fbc.scale = 2;
++		fbc.fg = 0xff40ff40u;
++		out("== mtkloader: Stage 2a (" HAKIOS_BOARD_NAME ") ==\n");
++		fbc.scale = 1;
++		fbc.fg = 0xffffffffu;
++		stage2a_probe();
++		dbg_delay_ms(4000);
++	}
++	chain_android();
++#endif
+ #if TOUCH_PROBE
+ 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
+ 	fbc.x = 0;
 diff --git a/loader/start.S b/loader/start.S
-index 44dcef6..904b652 100644
+index 44dcef6..5f1cd7a 100644
 --- a/loader/start.S
 +++ b/loader/start.S
 @@ -16,11 +16,15 @@
@@ -460,6 +661,21 @@ index 44dcef6..904b652 100644
      bl      watcher_main
  1:  wfe
      b       1b
+@@ -258,12 +303,12 @@ dcache_clean_range:
+  * of interrupts the handler saw. irq_count and irq_intid are C globals (mtkloader.c).
+  */
+ irq_wait:
+-    mov     x19, x0
++    mov     x9, x0
+     msr     daifclr, #0x3        /* IRQ and FIQ on */
+     isb
+ 1:  isb
+     mrs     x0, cntpct_el0
+-    cmp     x0, x19
++    cmp     x0, x9
+     b.lo    1b
+     msr     daifset, #0xf
+     isb
 @@ -321,7 +366,7 @@ fault_common:
      mrs     x2, elr_el1
      mrs     x3, far_el1

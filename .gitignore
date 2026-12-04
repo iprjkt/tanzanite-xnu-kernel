@@ -16,8 +16,9 @@ fw-*/
 *.metallib
 *.zst
 
-# Nested upstream clone (avoid accidental gitlink commit unless explicitly restructured)
+# Nested upstream clone & assembled XNU build tree
 /xnu-kernel-mtk-helio/
+/xnu-8796-hakios/
 
 # Local agent / private tooling
 .sober/
