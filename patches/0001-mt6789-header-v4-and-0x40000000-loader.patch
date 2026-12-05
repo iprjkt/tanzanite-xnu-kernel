@@ -50,18 +50,19 @@ index b08ae74..0216a6d 100644
  
  | Argument | What the source says |
 diff --git a/kernel/overlay/bsd/dev/hakios_board.h b/kernel/overlay/bsd/dev/hakios_board.h
-index e9ec216..4d8bc29 100644
+index e9ec216..17a31fd 100644
 --- a/kernel/overlay/bsd/dev/hakios_board.h
 +++ b/kernel/overlay/bsd/dev/hakios_board.h
-@@ -35,6 +35,7 @@ enum {
+@@ -35,6 +35,8 @@ enum {
  	HAKIOS_HAS_BATTERY_MT6358   = 1u << 4,  /* the MT6358's fuel gauge and BATADC; the cell is the board's [battery] (mtkbatt=1) */
  	HAKIOS_HAS_DISPLAY_OVL_FLIP = 1u << 5,  /* frames shown by pointing OVL0's layer 0 at a second picture inside LK's
  	                                         * framebuffer (MiniIOMobileFramebuffer.cpp, fb_flip=1) */
 +	HAKIOS_HAS_GPU_MALI_G57     = 1u << 6,  /* a Mali-G57 MC2 (Valhall JM) in MT6789 MFG's power domains (mali=1) */
++	HAKIOS_HAS_UFS_UFSHCI       = 1u << 7,  /* the root on UFS behind UFSHCI, strictly read-only (emmc_root=1) */
  	/*
  	 * Drivers of one part, wired the way one phone has it (the pins, the bus, the chip): a board lists
  	 * one only if it has that part wired that way. Asked for on any other board, the driver says so and
-@@ -43,6 +44,7 @@ enum {
+@@ -43,6 +45,7 @@ enum {
  	HAKIOS_HAS_TOUCH_TD4160     = 1u << 8,  /* an OmniVision TD4160 (TouchComm) on SPI2, its pins bit-banged (touchscreen=2) */
  	HAKIOS_HAS_CONNSYS_MT6631   = 1u << 9,  /* CONNSYS with an MT6631: Wi-Fi and Bluetooth (connsys_step=N) */
  	HAKIOS_HAS_CAMERA_S5KJN1    = 1u << 10, /* a Samsung S5K JN1 on CSI through SENINF and CAMSV (mtkcam=1) */
@@ -69,7 +70,7 @@ index e9ec216..4d8bc29 100644
  };
  
  struct hakios_board {
-@@ -60,9 +62,9 @@ struct hakios_board {
+@@ -60,9 +63,9 @@ struct hakios_board {
  
  	/* where the chip's blocks are (soc: [blocks]); 0: the SoC file does not say */
  	struct {
@@ -177,6 +178,31 @@ index cfc5fe9..53bf133 100644
  	}
  	mtk_pwrap_unlock();
  	return ok;
+diff --git a/kernel/overlay/bsd/dev/mtk_emmc.c b/kernel/overlay/bsd/dev/mtk_emmc.c
+index bdb4db9..d35c577 100644
+--- a/kernel/overlay/bsd/dev/mtk_emmc.c
++++ b/kernel/overlay/bsd/dev/mtk_emmc.c
+@@ -421,6 +421,9 @@ mtk_emmc_root(dev_t *root)
+ 	uint64_t t0 = mach_absolute_time(), ns;
+ 	uint32_t *probe;
+ 
++	if (hakios_board_has(HAKIOS_HAS_UFS_UFSHCI)) {
++		return mtk_ufs_root(root);
++	}
+ 	if (emmc_bmajor >= 0) {
+ 		*root = makedev(emmc_bmajor, 0);
+ 		return 0;
+@@ -456,6 +459,10 @@ mtk_emmc_root(dev_t *root)
+ void
+ mtk_emmc_devfs(void)
+ {
++	if (hakios_board_has(HAKIOS_HAS_UFS_UFSHCI)) {
++		mtk_ufs_devfs();
++		return;
++	}
+ 	if (emmc_bmajor < 0 || emmc_cmajor < 0) {
+ 		return;
+ 	}
 diff --git a/kernel/overlay/bsd/dev/mtk_keys.c b/kernel/overlay/bsd/dev/mtk_keys.c
 index 9bc4815..04073d4 100644
 --- a/kernel/overlay/bsd/dev/mtk_keys.c
@@ -664,6 +690,19 @@ index 84f6843..316560a 100644
  void mtk_mali_init(void);            /* boot-arg mali=1: the first phone's Mali-G52 brought up */
  void mtk_keys_init(void);         /* boot-arg buttons=2: the first phone's power and volume keys */
  /*
+diff --git a/kernel/overlay/bsd/sys/mtk_emmc.h b/kernel/overlay/bsd/sys/mtk_emmc.h
+index 4416986..ea1f250 100644
+--- a/kernel/overlay/bsd/sys/mtk_emmc.h
++++ b/kernel/overlay/bsd/sys/mtk_emmc.h
+@@ -10,6 +10,8 @@
+ __BEGIN_DECLS
+ int mtk_emmc_root(dev_t *root);        /* emmc_root=1: the device, set up on the first call; 0 or an errno */
+ void mtk_emmc_devfs(void);             /* /dev/emmc0, /dev/remmc0 once devfs is up */
++int mtk_ufs_root(dev_t *root);         /* emmc_root=1 on ufs-ufshci boards: read-only UFSHCI root */
++void mtk_ufs_devfs(void);              /* /dev/ufs0, /dev/rufs0 once devfs is up */
+ __END_DECLS
+ 
+ #endif /* _SYS_MTK_EMMC_H_ */
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 index 873d0d4..c1a8b8f 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
@@ -689,7 +728,7 @@ index 873d0d4..c1a8b8f 100644
  		IOLog("MiniIOMobileFramebuffer: fb_flip: the second picture could not be mapped\n");
  		return;
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
-index e204e97..ea06439 100644
+index e204e97..5bfebc8 100644
 --- a/kernel/patches/0001-build.patch
 +++ b/kernel/patches/0001-build.patch
 @@ -61,7 +61,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
@@ -697,7 +736,7 @@ index e204e97..ea06439 100644
  --- a/bsd/conf/files
  +++ b/bsd/conf/files
 -@@ -109,6 +109,35 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
-+@@ -109,6 +109,36 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -109,6 +109,37 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
   bsd/dev/unix_startup.c			standard
   
   bsd/dev/monotonic.c optional monotonic
@@ -709,6 +748,14 @@ index e204e97..ea06439 100644
  +bsd/dev/mtk_keys.c	standard
  +bsd/dev/mtk_mali.c	standard
  +bsd/dev/mtk_connsys.c	standard
+@@ -76,6 +77,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/mtk_wifi.c	standard
+ +bsd/dev/hakios_wpa.c	standard
+ +bsd/dev/mtk_emmc.c	standard
+++bsd/dev/mtk_ufs.c	standard
+ +bsd/dev/hakios_ustack.c	standard
+ +bsd/dev/mtk_scp.c	standard
+ +bsd/dev/hakios_battery.c	standard
 diff --git a/loader/build.sh b/loader/build.sh
 index d85f104..fda6ca1 100755
 --- a/loader/build.sh
@@ -1035,7 +1082,7 @@ index 157be53..1991722 100644
  3:  wfe
      b       3b
 diff --git a/loader/mtkloader.c b/loader/mtkloader.c
-index 2ef85ec..c074151 100644
+index 2ef85ec..1dfc0d8 100644
 --- a/loader/mtkloader.c
 +++ b/loader/mtkloader.c
 @@ -25,6 +25,12 @@
@@ -1330,7 +1377,23 @@ index 2ef85ec..c074151 100644
  	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
  	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
  
-@@ -3468,6 +3516,562 @@ rails_off:
+@@ -2400,8 +2448,13 @@ static void __attribute__((noreturn)) run_xnu(void)
+ 
+ 	out("md0 ");
+ 	out_hex(sys_size ? sys_pa : rd_pa);
+-	out(sys_size ? " (the system image), md1 " : XNU_ROOT_EMMC ? " is none: md1 (root.apfs), the system image on the eMMC" :
+-	    " (root.apfs only)");
++#ifdef HAKIOS_SOC_UFSHCI
++	out(sys_size ? " (the system image), md1 " : XNU_ROOT_EMMC ?
++	    " is none: md1 (root.apfs), the system image on UFS" : " (root.apfs only)");
++#else
++	out(sys_size ? " (the system image), md1 " : XNU_ROOT_EMMC ?
++	    " is none: md1 (root.apfs), the system image on the eMMC" : " (root.apfs only)");
++#endif
+ 	if (sys_size) {
+ 		out_hex(rd_pa);
+ 	}
+@@ -3468,6 +3521,562 @@ rails_off:
  static const char cam_probe_flag[] = "HAKIOS:CAM-PROBE";
  #endif /* CAM_PROBE */
  
@@ -1893,7 +1956,7 @@ index 2ef85ec..c074151 100644
  void mtkloader_main(uint64_t dtb)
  {
  	uint32_t mark = marker_get();
-@@ -3478,7 +4082,8 @@ void mtkloader_main(uint64_t dtb)
+@@ -3478,7 +4087,8 @@ void mtkloader_main(uint64_t dtb)
  	fbcon_init(fb_base, fb_pitch, 0, 1);
  
  	if (mark == MARK_DONE) {
@@ -1903,7 +1966,7 @@ index 2ef85ec..c074151 100644
  		chain_android();
  	}
  	if (mark == MARK_RUNNING) {
-@@ -3488,6 +4093,51 @@ void mtkloader_main(uint64_t dtb)
+@@ -3488,6 +4098,51 @@ void mtkloader_main(uint64_t dtb)
  	}
  
  	plog_reset();
@@ -2099,7 +2162,7 @@ index 40cce2f..95db427 100644
  #undef STUB
  
 diff --git a/tools/boards.py b/tools/boards.py
-index d66e40d..fd125f7 100755
+index d66e40d..634bc7e 100755
 --- a/tools/boards.py
 +++ b/tools/boards.py
 @@ -66,8 +66,8 @@ SOC_SCHEMA = {
@@ -2113,9 +2176,11 @@ index d66e40d..fd125f7 100755
          'mali', 'mmsys', 'disp_mutex0', 'smi_common', 'disp_ovl0', 'conn', 'conn_mcu', 'conn_hif_on',
          'conn_top_misc_off', 'conn_wbg', 'conn_misc_on', 'camsys', 'smi_larb3', 'seninf', 'camsv0', 'camsv1')},
      'cpufreq': {'armpll_big_con1': (X, True), 'big_mhz': (D, True)},
-@@ -92,8 +92,10 @@ BOARD_SCHEMA = {
+@@ -91,9 +91,12 @@ BOARD_SCHEMA = {
+ # (The names are those of hakios_board.h, which is where a new one is added.)
  FEATURE_BLOCKS = {
      'emmc-msdc': ('msdc0',),
++    'ufs-ufshci': ('ufshci',),
      'touch-td4160': ('spi2', 'gpio'),
 +    'touch-ft3519t': ('i2c0', 'imp_iic_wrap_w', 'gpio', 'eint'),
      'keys-mt6358': ('keypad', 'pwrap', 'apmixed', 'topckgen'),
@@ -2124,14 +2189,16 @@ index d66e40d..fd125f7 100755
      'connsys-mt6631': ('spm', 'pwrap', 'gpio', 'toprgu', 'infracfg_ao', 'btif', 'ap_dma_btif_tx', 'conn', 'conn_mcu',
                         'conn_hif_on', 'conn_top_misc_off', 'conn_wbg', 'conn_misc_on'),
      'scp-sensors': ('scp_sram', 'scp_cfg', 'scp_clkctrl', 'topckgen', 'infracfg_ao'),
-@@ -103,12 +105,14 @@ FEATURE_BLOCKS = {
+@@ -103,12 +106,16 @@ FEATURE_BLOCKS = {
      'display-ovl-flip': ('disp_ovl0',),
  }
  FEATURE_SECTIONS = {'battery-mt6358': ('battery',), 'connsys-mt6631': ('connsys',), 'display-ovl-flip': ('display',),
 -                    'touch-td4160': ('display',), 'emmc-msdc': ('loader',)}
-+                    'touch-td4160': ('display',), 'touch-ft3519t': ('display',), 'emmc-msdc': ('loader',)}
++                    'touch-td4160': ('display',), 'touch-ft3519t': ('display',), 'emmc-msdc': ('loader',),
++                    'ufs-ufshci': ('loader',)}
  FEATURE_BOOTARGS = {
      'emmc-msdc': 'emmc_root=1: the root on the flash, read by the kernel',
++    'ufs-ufshci': 'emmc_root=1: the root on UFS, read by the kernel',
      'touch-td4160': 'touchscreen=2',
 +    'touch-ft3519t': 'touchscreen=2',
      'keys-mt6358': 'buttons=2; mtk_cpufreq=1 looks at the clocks, =2 raises them; mali_mhz=N',

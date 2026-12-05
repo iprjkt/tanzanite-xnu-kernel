@@ -37,6 +37,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 ├── devices/tanzanite/board.toml                 # Redmi Note 14 4G board configuration
 ├── loader/ufs.h                                 # Read-only bare-metal UFSHCI HS-G3 driver for MT6789
 ├── kernel/overlay/bsd/dev/mtk_fts.c             # FocalTech FT3519T touch driver (I2C0 + APDMA + EINT9)
+├── kernel/overlay/bsd/dev/mtk_ufs.c             # Read-only UFSHCI HS-G3 kernel block driver (emmc_root=1)
 ├── patches/
 │   └── 0001-mt6789-header-v4-and-0x40000000-loader.patch
 └── scripts/
@@ -55,7 +56,8 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 - [x] Stage 3b: Full **iOS 16.5 (`20F66`) SpringBoard Home Screen** booted on `tanzanite`! Non-destructive 4 GiB `xnusys` partition carved off unencrypted `ext4` `userdata`, `system.apfs` (2.31 GiB) loaded from UFS HS-G3 into RAM (`0x140000000+0xc7000000`), Darwin 22.5.0 + `backboardd` + `SpringBoard` (`RC_JOBS=rc.jobs.unlock`) rendered iOS 16.5 Home Screen on the 1080×2400 AMOLED panel and returned cleanly to Hybrid Android+Halium!
 - [x] Stage 3c: Interactive hardware drivers verified live on iOS 16.5 — **FocalTech FT3519T touch** ([`kernel/overlay/bsd/dev/mtk_fts.c`](kernel/overlay/bsd/dev/mtk_fts.c), `IC 0x5452` `FW 0x2d` on `I2C0 0x11e00000 @ 0x38`, `mt6983_compat` 62-byte APDMA `0x10217080` + falling-edge `EINT9 0x1000b000`, 0 errors — Lock Screen unlock, Control Center, App Switcher, Settings, 5-finger exit to Android), **physical keys** (`MT6366 PWRKEY` / `HOMEKEY` VolUp via `pwrap@10026000` + `KP_MEM1` VolDown), and **battery** (`MT6366` fuel gauge & BATADC, `5350 mAh`)
 - [x] Stage 3d (Phase 1 & 2 — GPU + Panfrost + Metal): **Mali-G57 MC2 (`r0p1`, `0x90930010`, Valhall `v9` JM)** fully accelerating iOS 16.5! Kernel driver ([`mtk_mali.c`](patches/0001-mt6789-header-v4-and-0x40000000-loader.patch), `gpu-mali-g57`, `mali=1`, batched Valhall AS0 TLB flush) + **Mesa 25.0.7 Panfrost Valhall `v9`** (`panfrost-darwin.patch`: `['7', '9']` + `panfrost_cmdstream_screen_init_v9` + 16 MiB wired `tiler_heap`) + `HakiosMetal.bundle` (`metal=1`) — verified live at **51 FPS** with **103,037 GPU job chains (`0 failed`, `0 errors`)** and crisp 1080×2400 rendering
-- [ ] Stage 3d (Phase 3+): CONNSYS `connac1x` (`soc2_2`) Wi-Fi/BT, audio (`MT6789 AFE` + `MT6366`), UFS kernel block driver (freeing 2.3 GiB `md0` RAM), and Cortex-A76 cpufreq
+- [x] Stage 3d (Phase 3 — Read-only UFS Kernel Block Driver): [`kernel/overlay/bsd/dev/mtk_ufs.c`](kernel/overlay/bsd/dev/mtk_ufs.c) (`ufs-ufshci`, `emmc_root=1`) mounts `xnusys` (`system.apfs`) directly from UFS HS-G3 2-lane without copying 2.36 GiB into RAM — verified live at **674 MB/s** (`4 MB in 5 ms`, **`0 errors`**), cutting wired RAM from 2,891 MB to **388–567 MB**, boosting available RAM to **2,149–2,501 MB**, eliminating Jetsam kills/resprings (`0` kills), and running **109,849+ Mali-G57 GPU job chains (`0 failed`)**
+- [ ] Stage 3d (Phase 4+): CONNSYS `connac1x` (`soc2_2`) Wi-Fi/BT, audio (`MT6789 AFE` + `MT6366`), and Cortex-A76 cpufreq
 
 ## Usage
 
