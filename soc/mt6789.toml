@@ -45,6 +45,8 @@ conn = 0x18000000                   # /soc/wifi@18000000 (size 0x100000, connac1
 conn_mcu = 0x18002000               # /soc/consys@18002000 reg 0
 conn_hif_on = 0x18007000            # /soc/consys@18002000 reg 4
 conn_top_misc_off = 0x180b1000      # /soc/consys@18002000 reg 5
+conn_wbg = 0x18004000               # /soc/consys@18002000 reg 9 (MT6789 CONN_HIF_PDMA)
+conn_misc_on = 0x180c0000           # /soc/consys@18002000 reg 8 - 0x1000 (0x180c0284 mem_pdn + 0x180c1000 MCU_TOP_MISC_ON)
 camsys = 0x1a000000                 # /syscon@1a000000
 
 # Additional MT6789 blocks not yet in SOC_SCHEMA (for Stage 2/3 drivers):
