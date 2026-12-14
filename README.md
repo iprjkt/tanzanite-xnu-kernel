@@ -26,8 +26,9 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 | Display | 1080×2400 32bpp AMOLED (`o7_38_0c_0a_dsc_vdo`, video mode), LK FB `0xfe0d0000` (`0x1f2f0000` / pitch `4352`), active LK layer **`disp_ovl0_2l` `0x14006000`** |
 | GPU | Mali-G57 MC2 (`r0p1`, `0x9093`, Valhall Gen 1 / arch v9 Job Manager), `0x13000000`, `mfgcfg` `0x13fbf000` |
 | Touch | FocalTech FT3519T (`focaltech,fts`) on I2C `0x11e00000`, slave `0x38` |
-| PMIC / Keys | MT6366 / MT6358 via `pwrap@10026000`, keypad `0x10010000` |
-| Wi-Fi / BT | CONNSYS `connac1x` (`wifi@18000000`, `consys@18002000`, `btif@1100c000`, `soc2_2`) |
+| PMIC / Keys / RTC | MT6366 / MT6358 via `pwrap@10026000`, keypad `0x10010000`, MT6366 hardware RTC |
+| Audio | MT6789 AFE DL1 (`0x11210000`) + MT6366 PMIC DAC + dual SIPA SmartPA on I2C6 (`0x58` & `0x29`) |
+| Wi-Fi / BT | CONNSYS `connac1x` (`wifi@18000000`, `consys@18002000`, `btif@1100c000`, `soc2_2`, 6 MiB DMA window) |
 
 ## Repository Layout
 
@@ -38,6 +39,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 ├── loader/ufs.h                                 # Read-only bare-metal UFSHCI HS-G3 driver for MT6789
 ├── kernel/overlay/bsd/dev/mtk_fts.c             # FocalTech FT3519T touch driver (I2C0 + APDMA + EINT9)
 ├── kernel/overlay/bsd/dev/mtk_ufs.c             # Read-only UFSHCI HS-G3 kernel block driver (emmc_root=1)
+├── kernel/overlay/bsd/dev/mtk_audio.c           # MT6789 AFE DL1 + MT6366 DAC + dual SIPA SmartPA stereo audio driver
 ├── patches/
 │   └── 0001-mt6789-header-v4-and-0x40000000-loader.patch
 └── scripts/
@@ -62,7 +64,11 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
   - **Wi-Fi** (`mtk_wifi.c`): MT6789 `soc2_1x1` 20-byte `INIT_RXD_SIZE` (`WIFI_RAM_CODE_soc2_2_1d_1.bin` loaded in 48 ms, `HT 1 VHT 1 5 GHz 1`, 41-channel scan, **WPA2 4-way handshake** in 102–170 ms, DHCP + DNS + real TLS/HTTPS browsing with `0` dropped frames).
   - **Bluetooth** (`mtk_connsys.c` `bt_quirks()`): MT6789 BT 5.3 HCI quirks (`Write_Default_Erroneous_Data_Reporting` bit + clearing Extended/Periodic Advertising bits to avoid `LE_Set_Scan_Parameters` `0x0c` loop) -> `bluetoothd` Stack Did Start, 0 restarts, active BLE scan, blue BT toggle in Control Center.
   - **Display, Safari & Settings**: `/chosen/display-scale = 3` (`360×800 pt` @3x symmetrical UI/keyboard/status bar/Control Center), `inject.c` `disable_metal_in_process()` for `WebKit.GPU` / `WebKit.WebContent` / `MobileSafari` / `Preferences` under `metal=1` (fixing Safari infinite loading & `ogl-metal.mm:3308` aborts), on-demand Safari & About daemons (`medialibraryd`, `assetsd`, `nehelper-embedded`, Safari Cryptex daemons — fixing Settings → General → About force-close with 0 aborts/corpses), and instant `mtkloader` passthrough to GNU GRUB triple-boot (`Ubuntu Touch` / `Android` / `iOS 16.5`).
-- [ ] Stage 3d (Phase 5+): Audio (`MT6789 AFE` + `MT6366`) and Cortex-A76 cpufreq
+- [x] Stage 3d (Phase 5 — CPUfreq-HW, Mali-G57 880 MHz, Hardware RTC, Native Stereo Audio, Wi-Fi 802.11n HT + 128-slot DMA):
+  - **CPUfreq-HW & Mali-G57 Clock Scaling** (`mtk_cpufreq=2`, `mali_mhz=880`): Cortex-A76 scaled to **2,099 MHz** and Cortex-A55 to **1,899 MHz** via MT6789 CPUfreq-HW, plus Mali-G57 MC2 boosted to **880 MHz** for smooth SpringBoard/UI responsiveness.
+  - **MT6366 Hardware RTC** (`mtk_keys.c` + `mtkloader.c`): Reads live calendar time from MT6366 PMIC RTC over `pwrap` and passes epoch into XNU so system clock no longer resets to 1970-01-01 (fixing TLS/HTTPS certificate validation in Safari).
+  - **Native Stereo Speaker Audio** ([`kernel/overlay/bsd/dev/mtk_audio.c`](kernel/overlay/bsd/dev/mtk_audio.c), `audio-mt6789`, `mtk_audio=1`): MT6789 AFE DL1 + MT6366 PMIC DAC + dual SIPA SmartPA on I2C6 (`0x58` & `0x29`) with `hakios_guard_process()` safety limiter and 500 ms idle auto-shutdown — verified clear and loud stereo output live on device.
+  - **Wi-Fi Throughput & Link Quality** (`mtk_wifi.c`, `hakios_net.c`, `hakios_apple80211.c`): Expanded WPDMA rings from 32 → **128 slots** (using 2.56 MiB of the 6 MiB DMA window), yielded `wf_lock` during TX0 wait to eliminate RX starvation, enabled **802.11n HT** (`MCS 0..7`, `aucRxMcsBitmask`, fixed `u2HwDefaultFixedRateCode`), added live RSSI EWMA + `NOISE`/`RATE`/`PHY_MODE` Apple80211 reporting, and throttled off-channel scans while linked — verified live at **14 Mbps** (4× faster than 3.47 Mbps) with instant WPA2 handshake.
 
 ## Usage
 
