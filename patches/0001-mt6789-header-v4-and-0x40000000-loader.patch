@@ -2259,10 +2259,73 @@ index 4416986..ea1f250 100644
  
  #endif /* _SYS_MTK_EMMC_H_ */
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 873d0d4..c1a8b8f 100644
+index 873d0d4..b2f6742 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-@@ -488,7 +488,8 @@ extern "C" {
+@@ -300,7 +300,11 @@ class IOMobileFramebuffer : public IOService
+ 
+ public:
+ 	IOLock *        fLock;
+-	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
++	uint8_t *       fBase;                  /* current draw target (panel, flip back-buffer, or shadow back-buffer) */
++	uint8_t *       fPanelBase;             /* the real boot framebuffer (WCOMB) */
++	uint8_t *       fShadowBase;            /* cached RAM back-buffer for VBLANK top-to-bottom burst blit */
++	IOBufferMemoryDescriptor * fShadowMem;
++	uint64_t        fStatBlit;              /* time spent in VBLANK burst blit to WCOMB panel */
+ 	/* boot-arg fb_flip=1: two of the boot framebuffer's pictures, drawn in turn, the panel's
+ 	 * scanout (OVL0 layer 0) pointed at the finished one -- see flipStart() */
+ 	bool            fFlip;
+@@ -308,6 +312,11 @@ public:
+ 	uint8_t *       fFlipVA[2];             /* each, where the frame drawn into it starts */
+ 	uint32_t        fFlipPA[2];             /* each, the address OVL0 is given */
+ 	volatile uint32_t * fOvl;
++	bool            fHwVsync;               /* hardware VSync via OVL_INTSTA bit 1 (FRAME_COMPLETE) */
++	uint64_t        fVsyncPeriod;           /* hardware VSync period in mach_absolute_time ticks */
++	uint64_t        fLastVsync;             /* mach_absolute_time of last hardware VSync edge */
++	void vsyncStart(void);
++	uint64_t waitHwVsync(void);
+ 	void flipStart(void);
+ 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
+ 	uint32_t        fFillWidth, fCropX;         /* fbfit=2: the picture's width on the panel, and how much of it is cut off at each side */
+@@ -366,7 +375,10 @@ public:
+ 	/* the screen recording, if one was asked for */
+ 	uint32_t *      fColumn;                /* drawLayer(): source column for every panel column */
+ 	uint16_t *      fColumnWeight;          /* ... with fb_filter: how much of the column after it, of 256 */
++	int32_t         fColSx, fColSw, fColPx0, fColPx1, fColCx0, fColCx1;
++	bool            fColValid, fColFilter;
+ 	uint32_t *      fBlendRow;              /* ... and a row of the picture blended from two (fBlendRowSize pixels) */
++	uint32_t *      fOutRow;                /* ... cached L1 staging row before burst memcpy to WCOMB panel */
+ 	uint32_t        fBlendRowSize;
+ 	uint8_t *       fRecBase;
+ 	uint64_t        fRecSize, fRecUsed;
+@@ -386,15 +398,19 @@ public:
+ 	static void presenterMain(void * self, wait_result_t result);
+ 	void reportFrameTimes(void);
+ 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
+-	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
++	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * outRow);
++	void blitToPanel(void);
+ 	static void helperMain(void * self, wait_result_t result);
+ 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
+ 	unsigned        fThreads;
+ 	IOLock *        fHelperLock;
+ 	const struct RowJob * fHelperJob;
++	bool            fHelperBlit;
+ 	uint64_t        fHelperGeneration;
++	volatile SInt32 fHelperNextRow;         /* dynamic work-stealing cursor */
+ 	unsigned        fHelpersBusy, fHelpersStarted;
+ 	uint32_t *      fHelperBlend[7];
++	uint32_t *      fHelperOut[7];
+ 	void record(MiniIOSurface * s);
+ };
+ 
+@@ -484,38 +500,146 @@ extern "C" {
+ #include "../../bsd/dev/hakios_board.h"
+ }
+ #define FLIP_OVL0               (hakios_board()->blocks.disp_ovl0)
++#define FLIP_OVL_INTSTA         0x008
++#define FLIP_OVL_EN             0x00c
+ #define FLIP_OVL_L0_ADDR        0xf40
  #define FLIP_LK_FB_BASE         (hakios_board()->display.fb_base)      /* the board file's [display] */
  #define FLIP_LK_FB_SIZE         (hakios_board()->display.fb_size)
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -2271,8 +2334,128 @@ index 873d0d4..c1a8b8f 100644
 +#define HAKIOS_VM_WIMG_WCOMB    0x6u    /* VM_MEM_NOT_CACHEABLE | VM_MEM_COHERENT (arm/memory_types.h) */
  static TUNABLE(uint32_t, gFlipOn, "fb_flip", 0);
  
++void
++IOMobileFramebuffer::vsyncStart(void)
++{
++	const struct hakios_board *b = hakios_board();
++	uint64_t ts[3] = { 0 }, limit, now;
++	unsigned hits = 0;
++
++	if (b == NULL || b->blocks.disp_ovl0 == 0) {
++		return;
++	}
++	fOvl = (volatile uint32_t *) ml_io_map(FLIP_OVL0, PAGE_SIZE);
++	if (fOvl == NULL) {
++		return;
++	}
++	/* Probe OVL_INTSTA bit 1 (FRAME_COMPLETE_INT, W0C) without modifying INTEN */
++	clock_interval_to_deadline(80, kMillisecondScale, &limit);
++	fOvl[FLIP_OVL_INTSTA / 4] = ~0x2u;
++	__builtin_arm_dsb(0xf);
++	while (hits < 3 && (now = mach_absolute_time()) < limit) {
++		if (fOvl[FLIP_OVL_INTSTA / 4] & 0x2u) {
++			ts[hits++] = now;
++			fOvl[FLIP_OVL_INTSTA / 4] = ~0x2u;
++			__builtin_arm_dsb(0xf);
++		} else {
++			IODelay(50);
++		}
++	}
++	if (hits >= 2) {
++		uint64_t dt = ts[hits - 1] - ts[hits - 2], ns = 0;
++
++		absolutetime_to_nanoseconds(dt, &ns);
++		if (ns >= 4 * NSEC_PER_MSEC && ns <= 40 * NSEC_PER_MSEC) {
++			fHwVsync = true;
++			fVsyncPeriod = dt;
++			fLastVsync = ts[hits - 1];
++			hakios_keep("MiniIOMobileFramebuffer: hw vsync active, period %llu us (OVL_EN=%#x)",
++			    ns / 1000, fOvl[FLIP_OVL_EN / 4]);
++		}
++	}
++}
++
++uint64_t
++IOMobileFramebuffer::waitHwVsync(void)
++{
++	uint64_t now = mach_absolute_time(), margin, wake_early, deadline;
++
++	if (!fHwVsync || fOvl == NULL) {
++		return now;
++	}
++	nanoseconds_to_absolutetime(2000 * NSEC_PER_USEC, &margin);
++	nanoseconds_to_absolutetime(1400 * NSEC_PER_USEC, &wake_early);
++	/*
++	 * Sleep until ~1.4 ms before the next predicted VBLANK only when we are actively tracking
++	 * consecutive refreshes (avoid stale phase extrapolation after an idle pause).
++	 */
++	if (fLastVsync != 0 && fVsyncPeriod != 0 && now >= fLastVsync && now - fLastVsync < fVsyncPeriod * 2) {
++		uint64_t target = fLastVsync + fVsyncPeriod;
++
++		if (target <= now) {
++			target += fVsyncPeriod;
++		}
++		if (target > now + margin) {
++			clock_delay_until(target - wake_early);
++		}
++	}
++	now = mach_absolute_time();
++	clock_interval_to_deadline(20, kMillisecondScale, &deadline);
++	/*
++	 * Clear stale FRAME_COMPLETE bit after an idle pause or early in the refresh cycle;
++	 * if we are right around the expected VBLANK window (0.75..1.5 periods since last edge),
++	 * preserve an already-latched edge so we never discard a VBLANK that just fired.
++	 */
++	if (fLastVsync == 0 || now < fLastVsync || now - fLastVsync < fVsyncPeriod * 3 / 4 ||
++	    now - fLastVsync >= fVsyncPeriod * 3 / 2) {
++		fOvl[FLIP_OVL_INTSTA / 4] = ~0x2u;
++		__builtin_arm_dsb(0xf);
++	}
++	while (mach_absolute_time() < deadline) {
++		if (fOvl[FLIP_OVL_INTSTA / 4] & 0x2u) {
++			uint64_t edge = mach_absolute_time();
++
++			fOvl[FLIP_OVL_INTSTA / 4] = ~0x2u;
++			__builtin_arm_dsb(0xf);
++			if (fLastVsync != 0 && edge > fLastVsync) {
++				uint64_t dt = edge - fLastVsync;
++
++				if (dt >= fVsyncPeriod * 7 / 8 && dt <= fVsyncPeriod * 9 / 8) {
++					fVsyncPeriod = (fVsyncPeriod * 7 + dt) / 8;
++				}
++			}
++			fLastVsync = edge;
++			return edge;
++		}
++		IODelay(20);
++	}
++	fLastVsync = mach_absolute_time();
++	return fLastVsync;
++}
++
  void
-@@ -510,7 +511,8 @@ IOMobileFramebuffer::flipStart(void)
+ IOMobileFramebuffer::flipStart(void)
+ {
+-	uint64_t picture = (uint64_t) fRowBytes * vinfo.v_height, offset = (uint64_t) (fBase - (uint8_t *) vinfo.v_baseaddr);
++	uint64_t raw_picture = (uint64_t) fRowBytes * vinfo.v_height;
++	uint64_t offset = (uint64_t) (fBase - (uint8_t *) vinfo.v_baseaddr);
++	uint64_t picture;
+ 	uint32_t scanned;
+ 	vm_offset_t second;
+ 
+ 	if (!gFlipOn || !hakios_board_wants(HAKIOS_HAS_DISPLAY_OVL_FLIP, "fb_flip=1")) {
+ 		return;
+ 	}
+-	fOvl = (volatile uint32_t *) ml_io_map(FLIP_OVL0, PAGE_SIZE);
++	if (fOvl == NULL) {
++		fOvl = (volatile uint32_t *) ml_io_map(FLIP_OVL0, PAGE_SIZE);
++	}
+ 	scanned = fOvl != NULL ? fOvl[FLIP_OVL_L0_ADDR / 4] : 0;
+-	picture = (picture + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
++	picture = (raw_picture + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
+ 	if (scanned != (uint32_t) vinfo.v_physaddr || scanned < FLIP_LK_FB_BASE ||
+ 	    scanned + 2 * picture > FLIP_LK_FB_BASE + FLIP_LK_FB_SIZE) {
+ 		IOLog("MiniIOMobileFramebuffer: fb_flip: OVL0 reads %#x, the console's framebuffer is at %#llx: "
  		    "not flipping\n", scanned, (unsigned long long) vinfo.v_physaddr);
  		return;
  	}
@@ -2282,6 +2465,566 @@ index 873d0d4..c1a8b8f 100644
  	if (second == 0) {
  		IOLog("MiniIOMobileFramebuffer: fb_flip: the second picture could not be mapped\n");
  		return;
+ 	}
+-	memcpy((void *) second, (const void *) vinfo.v_baseaddr, (size_t) picture);
++	memcpy((void *) second, (const void *) vinfo.v_baseaddr, (size_t) raw_picture);
++	__builtin_arm_dsb(0xf);
+ 	fFlipVA[0] = fBase;
+ 	fFlipVA[1] = (uint8_t *) second + offset;
+ 	fFlipPA[0] = scanned;
+@@ -625,11 +749,28 @@ IOMobileFramebuffer::start(IOService * provider)
+ 		IOLog("MiniIOMobileFramebuffer: the picture one to one: %u of its %u columns, the panel's rows from %u\n",
+ 		    fWidth - 2 * fCropX, fWidth, (vinfo.v_height - fHeight) / 2);
+ 	}
++	vsyncStart();
+ 	flipStart();
++	fPanelBase = fBase;
+ 	fColumn = IONewZero(uint32_t, fPanelWidth);
+ 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
++	fOutRow = IONew(uint32_t, fPanelWidth);
++	for (unsigned i = 0; i + 1 < fThreads; i++) {
++		fHelperOut[i] = IONew(uint32_t, fPanelWidth);
++	}
+ 	fDiff = gDiff != 0;
+ 	fDiffLeft = fDiffTop = ~0u;
++	if (!fFlip && fHwVsync && !fDiff && fPanelHeight != 0 && fRowBytes != 0) {
++		size_t shadowSize = (size_t) fPanelHeight * fRowBytes;
++
++		fShadowMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, shadowSize, PAGE_SIZE);
++		if (fShadowMem != NULL) {
++			fShadowBase = (uint8_t *) fShadowMem->getBytesNoCopy();
++			bzero(fShadowBase, shadowSize);
++			hakios_keep("MiniIOMobileFramebuffer: shadow back-buffer %u KB for VBLANK burst blit",
++			    (unsigned) (shadowSize >> 10));
++		}
++	}
+ 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
+ 	    fPanelWidth, fPanelHeight, fRowBytes);
+ 
+@@ -748,15 +889,17 @@ IOMobileFramebuffer::defaultSurface(void)
+ }
+ 
+ /*
+- * Two pixels mixed: `w` of 256 of the second. Two of the four channels at a time, in one word.
++ * Two pixels mixed: `w` of 256 of the second. All four 8-bit channels at once in one 64-bit word
++ * (each channel sits in a 16-bit lane so 255 * 256 = 65280 never overflows into the next lane).
+  */
+ static inline uint32_t
+ blend(uint32_t a, uint32_t b, uint32_t w)
+ {
+-	uint32_t rb = ((a & 0xff00ff) * (256 - w) + (b & 0xff00ff) * w) >> 8 & 0xff00ff;
+-	uint32_t ga = ((a >> 8 & 0xff00ff) * (256 - w) + (b >> 8 & 0xff00ff) * w) & 0xff00ff00;
++	uint64_t pa = (a & 0x00ff00ffULL) | ((uint64_t) (a & 0xff00ff00u) << 24);
++	uint64_t pb = (b & 0x00ff00ffULL) | ((uint64_t) (b & 0xff00ff00u) << 24);
++	uint64_t r = (pa * (256u - w) + pb * w) >> 8;
+ 
+-	return rb | ga;
++	return (uint32_t) ((r & 0x00ff00ffULL) | ((r >> 24) & 0xff00ff00ULL));
+ }
+ 
+ /*
+@@ -784,13 +927,16 @@ struct RowJob {
+ };
+ 
+ void
+-IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
++IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * outRow)
+ {
+ 	const uint8_t * pixels = job->pixels;
+ 	uint32_t stride = job->stride;
+ 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
+ 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
+ 	bool filter = job->filter;
++	const uint32_t n = (uint32_t) (cx1 - cx0);
++	const uint32_t * __restrict column = fColumn + cx0;
++	const uint16_t * __restrict weights = fColumnWeight + cx0;
+ 
+ 	for (int32_t y = y0; y < y1; y++) {
+ 		const uint32_t * from;
+@@ -803,26 +949,50 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 		if (job->unscaled) {
+ 			/* not scaled at all */
+ 			memcpy(to + cx0, pixels + (size_t) (sy + y - py0) * stride + (size_t) (sx + cx0 - px0) * 4,
+-			    (size_t) (cx1 - cx0) * 4);
++			    (size_t) n * 4);
+ 			continue;
+ 		}
+ 		if (filter) {
+ 			int64_t at = sample_at(y - py0, sh, py1 - py0);
+ 			uint32_t row = (uint32_t) (at >> 8), weight = (uint32_t) (at & 255);
+-			const uint32_t * upper = (const uint32_t *) (pixels + (size_t) (sy + row) * stride) + sx;
++			const uint32_t * __restrict upper = (const uint32_t *) (pixels + (size_t) (sy + row) * stride) + sx;
+ 
+-			if (weight == 0 || row + 1 >= (uint32_t) sh) {
++			if (weight < 12 || row + 1 >= (uint32_t) sh) {
+ 				from = upper;
++			} else if (weight > 244) {
++				from = (const uint32_t *) (pixels + (size_t) (sy + row + 1) * stride) + sx;
+ 			} else {
+-				const uint32_t * lower = (const uint32_t *) (pixels + (size_t) (sy + row + 1) * stride) + sx;
++				const uint32_t * __restrict lower = (const uint32_t *) (pixels + (size_t) (sy + row + 1) * stride) + sx;
+ 				uint32_t first = fColumn[cx0], last = fColumn[cx1 - 1] + 1 < (uint32_t) sw ? fColumn[cx1 - 1] + 1 : fColumn[cx1 - 1];
+-
+ 				uint32_t * __restrict mixed = blendRow;
++				uint32_t c = first;
++
++				/* Two pixels at a time via 64-bit compare: skips ~75% of solid UI pixels in 1 load/store */
++				if ((c & 1u) && c <= last) {
++					uint32_t a = upper[c], b = lower[c];
+ 
+-				for (uint32_t c = first; c <= last; c++) {
++					mixed[c] = a == b ? a : blend(a, b, weight);
++					c++;
++				}
++				for (; c + 1 <= last; c += 2) {
++					uint64_t a2, b2;
++
++					memcpy(&a2, upper + c, sizeof(a2));
++					memcpy(&b2, lower + c, sizeof(b2));
++					if (a2 == b2) {
++						memcpy(mixed + c, &a2, sizeof(a2));
++					} else {
++						uint32_t a0 = (uint32_t) a2, b0 = (uint32_t) b2;
++						uint32_t a1 = (uint32_t) (a2 >> 32), b1 = (uint32_t) (b2 >> 32);
++
++						mixed[c] = a0 == b0 ? a0 : blend(a0, b0, weight);
++						mixed[c + 1] = a1 == b1 ? a1 : blend(a1, b1, weight);
++					}
++				}
++				if (c <= last) {
+ 					uint32_t a = upper[c], b = lower[c];
+ 
+-					mixed[c] = a == b ? a : blend(a, b, weight);           /* (most of a screen is the same as next to it) */
++					mixed[c] = a == b ? a : blend(a, b, weight);
+ 				}
+ 				from = blendRow;
+ 			}
+@@ -843,25 +1013,39 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+ 				}
+ 			}
+ 		}
++		uint32_t * __restrict dstRow = outRow != NULL ? outRow : to + cx0;
+ 		if (filter) {
+-			const uint32_t * __restrict column = fColumn + cx0;
+-			const uint16_t * __restrict weights = fColumnWeight + cx0;
+-			uint32_t * __restrict out = to + cx0;
++			for (uint32_t i = 0; i < n; i++) {
++				uint32_t c = column[i], w = weights[i];
++
++				if (w == 0) {
++					dstRow[i] = from[c];
++				} else if (w == 256) {
++					dstRow[i] = from[c + 1];
++				} else {
++					uint64_t ab;
+ 
+-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
+-				uint32_t c = column[i], w = weights[i], a = from[c];
++					memcpy(&ab, from + c, sizeof(ab));
++					uint32_t a = (uint32_t) ab, b = (uint32_t) (ab >> 32);
+ 
+-				out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
++					dstRow[i] = a == b ? a : blend(a, b, w);
++				}
+ 			}
+ 		} else {
+-			for (int32_t x = cx0; x < cx1; x++) {
+-				to[x] = from[fColumn[x]];
++			for (uint32_t i = 0; i < n; i++) {
++				dstRow[i] = from[column[i]];
+ 			}
+ 		}
++		if (outRow != NULL) {
++			memcpy(to + cx0, outRow, (size_t) n * 4);
++		}
+ 	}
+ }
+ 
+-/* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
++/* A helper of the scaling (fb_threads): dynamically steals 16-row strips top-to-bottom so big cores never wait on little cores. */
++#define ROW_CHUNK 16
++#define BLIT_CHUNK 32
++
+ void
+ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+ {
+@@ -874,8 +1058,8 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+ 	IOLockUnlock(fb->fHelperLock);
+ 	for (;;) {
+ 		const RowJob * job;
+-		int32_t rows, y0, y1;
+-		uint32_t * blend;
++		bool doBlit;
++		uint32_t * blend, * out;
+ 
+ 		IOLockLock(fb->fHelperLock);
+ 		while (fb->fHelperGeneration == done) {
+@@ -883,13 +1067,34 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+ 		}
+ 		done = fb->fHelperGeneration;
+ 		job = fb->fHelperJob;
++		doBlit = fb->fHelperBlit;
+ 		IOLockUnlock(fb->fHelperLock);
+-		/* share index + 1 of fThreads (the presenter takes share 0) */
+-		rows = job->py1 - job->py0;
+-		y0 = job->py0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
+-		y1 = job->py0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+-		blend = fb->fHelperBlend[index];
+-		fb->drawRows(job, y0, y1, blend);
++		if (doBlit) {
++			for (;;) {
++				int32_t y0 = OSAddAtomic(BLIT_CHUNK, &fb->fHelperNextRow);
++
++				if (y0 >= (int32_t) fb->fPanelHeight) {
++					break;
++				}
++				int32_t y1 = y0 + BLIT_CHUNK < (int32_t) fb->fPanelHeight ? y0 + BLIT_CHUNK : (int32_t) fb->fPanelHeight;
++				size_t off = (size_t) y0 * fb->fRowBytes;
++
++				memcpy(fb->fPanelBase + off, fb->fShadowBase + off, (size_t) (y1 - y0) * fb->fRowBytes);
++			}
++		} else {
++			blend = fb->fHelperBlend[index];
++			out = fb->fBase == fb->fShadowBase ? NULL : fb->fHelperOut[index];
++			for (;;) {
++				int32_t y0 = OSAddAtomic(ROW_CHUNK, &fb->fHelperNextRow);
++
++				if (y0 >= job->py1) {
++					break;
++				}
++				int32_t y1 = y0 + ROW_CHUNK < job->py1 ? y0 + ROW_CHUNK : job->py1;
++
++				fb->drawRows(job, y0, y1, blend, out);
++			}
++		}
+ 		IOLockLock(fb->fHelperLock);
+ 		fb->fHelpersBusy--;
+ 		if (fb->fHelpersBusy == 0) {
+@@ -899,6 +1104,44 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+ 	}
+ }
+ 
++/* Blast the finished cached shadow back-buffer into the WCOMB panel top-to-bottom right at VBLANK. */
++void
++IOMobileFramebuffer::blitToPanel(void)
++{
++	if (fShadowBase == NULL || fPanelBase == NULL) {
++		return;
++	}
++	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
++		memcpy(fPanelBase, fShadowBase, (size_t) fPanelHeight * fRowBytes);
++		__builtin_arm_dsb(0xf);
++		return;
++	}
++	IOLockLock(fHelperLock);
++	fHelperBlit = true;
++	fHelperNextRow = 0;
++	fHelpersBusy = fThreads - 1;
++	fHelperGeneration++;
++	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
++	IOLockUnlock(fHelperLock);
++	for (;;) {
++		int32_t y0 = OSAddAtomic(BLIT_CHUNK, &fHelperNextRow);
++
++		if (y0 >= (int32_t) fPanelHeight) {
++			break;
++		}
++		int32_t y1 = y0 + BLIT_CHUNK < (int32_t) fPanelHeight ? y0 + BLIT_CHUNK : (int32_t) fPanelHeight;
++		size_t off = (size_t) y0 * fRowBytes;
++
++		memcpy(fPanelBase + off, fShadowBase + off, (size_t) (y1 - y0) * fRowBytes);
++	}
++	IOLockLock(fHelperLock);
++	while (fHelpersBusy != 0) {
++		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
++	}
++	IOLockUnlock(fHelperLock);
++	__builtin_arm_dsb(0xf);
++}
++
+ /*
+  * Put a rectangle of a 32-bit surface on the screen. `dst` is in display coordinates; the
+  * panel may be of another size, and the layer itself may be scaled: both are done in one
+@@ -957,19 +1200,39 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 			fBlendRowSize = 0;
+ 		}
+ 	}
+-	filter = filter && fBlendRow != NULL;
+-	/* which pixel of a source row each pixel of a panel row takes: worked out once, not 2.6 million times */
++	filter = filter && fBlendRow != NULL && sw > 1;
++	/* which pixel of a source row each pixel of a panel row takes: cached across identical frames */
+ 	cx0 = px0 < 0 ? 0 : px0;
+ 	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
+-	for (int32_t x = cx0; x < cx1; x++) {
+-		if (filter) {
+-			int64_t at = sample_at(x - px0, sw, px1 - px0);
+-
+-			fColumn[x] = (uint32_t) (at >> 8);              /* (in the blended row: from sx on) */
+-			fColumnWeight[x] = (uint16_t) (fColumn[x] + 1 < (uint32_t) sw ? at & 255 : 0);
+-		} else {
+-			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
++	if (!fColValid || fColSx != sx || fColSw != sw || fColPx0 != px0 || fColPx1 != px1 ||
++	    fColCx0 != cx0 || fColCx1 != cx1 || fColFilter != filter) {
++		for (int32_t x = cx0; x < cx1; x++) {
++			if (filter) {
++				int64_t at = sample_at(x - px0, sw, px1 - px0);
++				uint32_t col = (uint32_t) (at >> 8);
++
++				/* Clamp so from[col + 1] is always in bounds without per-pixel branching */
++				if (col + 1 >= (uint32_t) sw) {
++					fColumn[x] = sw > 1 ? (uint32_t) (sw - 2) : 0;
++					fColumnWeight[x] = sw > 1 ? 256 : 0;
++				} else {
++					uint16_t w = (uint16_t) (at & 255);
++
++					fColumn[x] = col;
++					fColumnWeight[x] = w < 12 ? 0 : (w > 244 ? 256 : w);
++				}
++			} else {
++				fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
++			}
+ 		}
++		fColSx = sx;
++		fColSw = sw;
++		fColPx0 = px0;
++		fColPx1 = px1;
++		fColCx0 = cx0;
++		fColCx1 = cx1;
++		fColFilter = filter;
++		fColValid = true;
+ 	}
+ 	job.pixels = s->pixels();
+ 	job.stride = s->info.bytesPerRow;
+@@ -985,18 +1248,30 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 	job.cx1 = cx1;
+ 	job.filter = filter;
+ 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && cx1 > cx0;     /* (cut at the sides: fbfit=3) */
++	uint32_t * mainOut = fBase == fShadowBase ? NULL : fOutRow;
+ 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
+-		drawRows(&job, py0, py1, fBlendRow);
++		drawRows(&job, py0, py1, fBlendRow, mainOut);
+ 		return;
+ 	}
+-	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
++	/* shared out via dynamic 16-row work-stealing: presenter and helpers pull strips until py1 */
+ 	IOLockLock(fHelperLock);
++	fHelperBlit = false;
+ 	fHelperJob = &job;
++	fHelperNextRow = py0;
+ 	fHelpersBusy = fThreads - 1;
+ 	fHelperGeneration++;
+ 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
+ 	IOLockUnlock(fHelperLock);
+-	drawRows(&job, py0, py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads), fBlendRow);
++	for (;;) {
++		int32_t y0 = OSAddAtomic(ROW_CHUNK, &fHelperNextRow);
++
++		if (y0 >= py1) {
++			break;
++		}
++		int32_t y1 = y0 + ROW_CHUNK < py1 ? y0 + ROW_CHUNK : py1;
++
++		drawRows(&job, y0, y1, fBlendRow, mainOut);
++	}
+ 	IOLockLock(fHelperLock);
+ 	while (fHelpersBusy != 0) {
+ 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
+@@ -1213,7 +1488,7 @@ static IOMobileFramebuffer * gLiveFB;
+ bool
+ IOMobileFramebuffer::grab(uint8_t * out, uint32_t max, uint32_t * width, uint32_t * height, uint32_t * stride)
+ {
+-	const uint8_t * from = fFlip ? fFlipVA[fFront] : fBase;
++	const uint8_t * from = fShadowBase != NULL ? fShadowBase : (fFlip ? fFlipVA[fFront] : fPanelBase);
+ 	uint32_t w = fPanelWidth, h = fPanelHeight;
+ 
+ 	if (from == NULL || w == 0 || h == 0 || (uint64_t) w * h * 4 > max) {
+@@ -1332,43 +1607,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	}
+ 	fStatWaiting += mach_absolute_time() - began;
+ 	began = ready = mach_absolute_time();
+-	if (gOnTheBeat) {
+-		uint64_t period, aim, next;
+-
+-		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+-		aim = period * 3 / 8;
+-		next = fReady;
+-		fReady = began;
+-		if (fBeat == 0 || began - next > period * 3 / 2) {
+-			fBeat = began;
++	/*
++	 * With double-buffering (fFlip) or cached shadow back-buffer (fShadowBase), scale the frame
++	 * completely off-screen first while the panel safely scans the previous frame, then wait for
++	 * the hardware VBLANK edge to either flip OVL0 or burst-blit the finished shadow buffer into
++	 * the live WCOMB framebuffer in ~1 ms (10-15x faster than the 16.6 ms panel scanout).
++	 */
++	bool offscreen = fFlip || fShadowBase != NULL;
++	if (!offscreen && gOnTheBeat) {
++		if (fHwVsync) {
++			uint64_t w0 = mach_absolute_time();
++
++			began = waitHwVsync();
++			fStatOnBeat++;
++			fStatBeatWait += began - w0;
+ 		} else {
+-			for (next = fBeat + period; next < began; next += period) {
+-			}
+-			if (next - began > aim) {
+-				next -= (next - began - aim) / 8;
++			uint64_t period, aim, next;
++
++			nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++			aim = period * 3 / 8;
++			next = fReady;
++			fReady = began;
++			if (fBeat == 0 || began - next > period * 3 / 2) {
++				fBeat = began;
+ 			} else {
+-				next += (aim - (next - began)) / 8;
++				for (next = fBeat + period; next < began; next += period) {
++				}
++				if (next - began > aim) {
++					next -= (next - began - aim) / 8;
++				} else {
++					next += (aim - (next - began)) / 8;
++				}
++				clock_delay_until(next);
++				fBeat = next;
++				fStatOnBeat++;
++				fStatBeatWait += mach_absolute_time() - began;
++				began = mach_absolute_time();
+ 			}
+-			clock_delay_until(next);
+-			fBeat = next;
+-			fStatOnBeat++;
+-			fStatBeatWait += mach_absolute_time() - began;
+-			began = mach_absolute_time();
+ 		}
+ 	}
+-	shown = began;
+ 	IOLockLock(fLock);
+-	if (fLastFrame != 0) {
+-		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
+-		nanos /= NSEC_PER_MSEC;
+-		if (nanos >= FRAME_PAUSE) {
+-			fFramePauses++;
+-		} else {
+-			fFrameTimes[nanos < FRAME_TIMES ? nanos : FRAME_TIMES]++;
+-			fFrameLongest = nanos > fFrameLongest ? (uint32_t) nanos : fFrameLongest;
+-		}
+-	}
+-	fLastFrame = began;
+ 	report = fSwapsShown < 8;
+ 	if (report) {
+ 		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
+@@ -1377,7 +1655,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	}
+ 	if (fFlip) {
+ 		fBase = fFlipVA[fFront ^ 1];    /* (the picture not on the panel) */
++	} else if (fShadowBase != NULL) {
++		fBase = fShadowBase;
+ 	}
++	uint64_t drawStart = mach_absolute_time();
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+ 		int32_t src[4], dst[4];
+@@ -1426,12 +1707,50 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			}
+ 		}
+ 	}
++	uint64_t drawElapsed = mach_absolute_time() - drawStart;
+ 	if (fFlip) {
++		__builtin_arm_dsb(0xf);
++		if (gOnTheBeat && fHwVsync) {
++			uint64_t w0 = mach_absolute_time();
++
++			shown = waitHwVsync();
++			fStatOnBeat++;
++			fStatBeatWait += shown - w0;
++		} else {
++			shown = mach_absolute_time();
++		}
+ 		fFront ^= 1;
+ 		fOvl[FLIP_OVL_L0_ADDR / 4] = fFlipPA[fFront];
+ 		__builtin_arm_dsb(0xf);
++	} else if (fShadowBase != NULL) {
++		if (gOnTheBeat && fHwVsync) {
++			uint64_t w0 = mach_absolute_time();
++
++			shown = waitHwVsync();
++			fStatOnBeat++;
++			fStatBeatWait += shown - w0;
++		} else {
++			shown = mach_absolute_time();
++		}
++		uint64_t blitStart = mach_absolute_time();
++
++		blitToPanel();
++		fStatBlit += mach_absolute_time() - blitStart;
++	} else {
++		shown = began;
+ 	}
+ 	drawn = mach_absolute_time();
++	if (fLastFrame != 0) {
++		absolutetime_to_nanoseconds(shown - fLastFrame, &nanos);
++		nanos /= NSEC_PER_MSEC;
++		if (nanos >= FRAME_PAUSE) {
++			fFramePauses++;
++		} else {
++			fFrameTimes[nanos < FRAME_TIMES ? nanos : FRAME_TIMES]++;
++			fFrameLongest = nanos > fFrameLongest ? (uint32_t) nanos : fFrameLongest;
++		}
++	}
++	fLastFrame = shown;
+ 	/*
+ 	 * Its surfaces are on the panel now, and only now may the swap after it be handed over. Until
+ 	 * 27 October this was done before the copy: the window server, which draws in turn into just
+@@ -1464,18 +1783,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 
+ 	/* every five seconds in which something was drawn: how many frames, and what each cost here */
+ 	fStatFrames++;
+-	fStatDrawing += mach_absolute_time() - began;
++	fStatDrawing += drawElapsed;
+ 	if (fStatSince == 0) {
+-		fStatSince = began;
++		fStatSince = shown;
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - fStatSince, &nanos);
+ 	if (nanos >= 5 * NSEC_PER_SEC) {
+-		uint64_t drawing, waiting, beat;
++		uint64_t drawing, waiting, beat, blit;
+ 		unsigned different;
+ 
+ 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
+ 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
+ 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
++		absolutetime_to_nanoseconds(fStatBlit, &blit);
+ 		/* the first few reports only: the measurement holds interrupts off for a millisecond */
+ 		static unsigned measured;
+ 
+@@ -1486,12 +1806,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 			measured++;
+ 			hakios_keep("MiniIOMobileFramebuffer: core %d runs at %u MHz", core, mhz);
+ 		}
+-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
++		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us scaling + %llu us blit, after %llu us "
+ 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
+ 		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
+ 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+-		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
+-		    fStatHeld, fStatLost, fStatSwapsLate);
++		    blit / fStatFrames / NSEC_PER_USEC, waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat,
++		    fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0, fStatHeld, fStatLost, fStatSwapsLate);
+ 		if (recorded != NULL) {
+ 			/* what this frame looks like, for a run nobody watches: its average colour, and how much of it is not black */
+ 			uint64_t sum[3] = { 0, 0, 0 };
+@@ -1558,6 +1878,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		fStatFrames = 0;
+ 		fStatDrawing = 0;
++		fStatBlit = 0;
+ 		fStatSince = 0;
+ 	}
+ 	IOLockUnlock(fLock);
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
 index e204e97..660d570 100644
 --- a/kernel/patches/0001-build.patch
