@@ -1,15 +1,18 @@
 /*
- * Read-only UFSHCI (JESD223) kernel block driver for MediaTek UFS boards (MT6789 / tanzanite).
+ * UFSHCI (JESD223) kernel block driver for MediaTek UFS boards (MT6789 / tanzanite).
  *
  * Mounts the board's [loader] system_partition ("xnusys", holding system.apfs) directly from UFS
  * when boot-arg emmc_root=1 is present on a board listing "ufs-ufshci", instead of copying 2.36 GB
  * into DRAM as md0. Dispatched from mtk_emmc_root() / mtk_emmc_devfs() in bsd/dev/mtk_emmc.c.
  *
- * Strictly READ-ONLY by construction:
- *   - No SCSI WRITE opcode is implemented (NOP OUT, QUERY READ/SET fDeviceInit, TEST UNIT READY,
- *     and READ(10) only).
- *   - open() refuses FWRITE with EROFS, strategy() refuses writes with EROFS, cdevsw.d_write is
- *     eno_rdwrt, and DKIOCISWRITABLE reports 0.
+ * Partition split & write safety fence:
+ *   - Minor 0 (/dev/ufs0, /dev/rufs0, /dev/emmc0): the read-only APFS container image
+ *     [ufs_lba4k .. ufs_apfs_end_4k). Permanently read-only (FWRITE/writes refused with EROFS,
+ *     DKIOCISWRITABLE reports 0) so system.apfs can never be corrupted.
+ *   - Minor 1 (/dev/ufs0s1, /dev/rufs0s1, /dev/rufs_darwin): the unused tail inside
+ *     system_partition starting at a 1 MiB safety margin past system.apfs up to GPT last_lba.
+ *     Writable ONLY when boot-arg ufs_write=1 is set. ufs_write_4k() enforces LUN 2 and
+ *     strict [ufs_data_lba4k .. ufs_part_last_4k] bounds before issuing SCSI WRITE(10).
  *
  * Ported from loader/ufs.h (verified at HS-G3 2-lane / 872 MiB/s on tanzanite) with XNU EL1
  * virtual memory, scatter-gather PRDT over a 256 KiB wired bounce buffer, and explicit ARM64
@@ -31,6 +34,7 @@
 #include <sys/mtk_emmc.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
 #include <vm/vm_kern.h>
 #include "hakios_board.h"
 
@@ -45,6 +49,7 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 #define UFS_BOUNCE_SIZE         (256u << 10)    /* 256 KiB DMA bounce buffer (64 x 4 KiB blocks) */
 #define UFS_MAX_BLOCKS_512      (UFS_BOUNCE_SIZE / 512u)
 #define UFS_MAX_PRDS            64u             /* UCD_PRDT holds 1024 B = 64 x 16 B descriptors */
+#define UFS_DATA_MARGIN_4K      256u            /* 1 MiB guard between APFS containers and writable tail */
 
 /* UFSHCI registers (JESD223) */
 #define UFS_CAP                 0x00u
@@ -123,7 +128,9 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 /* UTRD DW0 fields (little-endian JESD223) */
 #define UTRD_CT_UFS             (1u << 28)
 #define UTRD_DD_NONE            (0u << 25)
-#define UTRD_DD_IN              (2u << 25)
+#define UTRD_DD_OUT             (1u << 25)      /* System memory -> Target (SCSI WRITE) */
+#define UTRD_DD_IN              (2u << 25)      /* Target -> System memory (SCSI READ) */
+#define UTRD_DD_MASK            (3u << 25)
 #define UTRD_INT                (1u << 24)
 #define OCS_SUCCESS             0x0u
 #define OCS_INVALID             0xfu
@@ -141,6 +148,7 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 #define UPIU_RESPONSE           0x21u
 #define UPIU_QUERY_RESP         0x36u
 #define UPIU_FLAG_READ          0x40u
+#define UPIU_FLAG_WRITE         0x20u
 
 #define UPIU_QUERY_FUNC_READ    0x01u
 #define UPIU_QUERY_FUNC_WRITE   0x81u
@@ -155,16 +163,32 @@ static uint64_t ufs_ucd_pa;
 static vm_offset_t ufs_bounce_va;       /* wired 256 KiB DMA bounce buffer */
 
 static uint64_t ufs_lba4k;              /* first 4 KiB LBA of system_partition on LUN 2 */
-static uint64_t ufs_blocks_512;         /* image length in 512-byte logical sectors */
+static uint64_t ufs_part_last_4k;       /* inclusive last 4 KiB LBA of system_partition on LUN 2 */
+static uint64_t ufs_blocks_512;         /* APFS container image length in 512-byte sectors (minor 0, RO) */
+static uint64_t ufs_data_lba4k;         /* first 4 KiB LBA of writable tail inside system_partition (minor 1) */
+static uint64_t ufs_data_blocks_512;    /* writable tail length in 512-byte sectors (minor 1) */
 static int ufs_bmajor = -1, ufs_cmajor = -1;
 static uint32_t ufs_hs_rx, ufs_hs_tx, ufs_hs_lrx, ufs_hs_ltx, ufs_hs_ok;
 
+/* boot-arg ufs_write=1: enable SCSI WRITE(10) on the unused tail of system_partition (/dev/ufs0s1, /dev/rufs_darwin) */
+static uint32_t ufs_write_enabled;
+/* boot-arg ufs_write_test=1: run non-destructive 4 MB write + sync + readback self-test on the tail of system_partition */
+static uint32_t ufs_write_test;
+
 static const char *ufs_failed;
 static uint32_t ufs_failed_status;
-static uint64_t ufs_reads, ufs_read_bytes, ufs_errors;
+static uint64_t ufs_reads, ufs_read_bytes, ufs_writes, ufs_write_bytes, ufs_syncs, ufs_errors;
+
+#define VAR_SAVE_NONE           0
+#define VAR_SAVE_IDLE           1
+#define VAR_SAVE_WANTED         2
+#define VAR_SAVE_DONE           3
+static int ufs_var_busy;
+static int ufs_var_save;
 
 static LCK_GRP_DECLARE(ufs_lck_grp, "hakios-ufs");
 static LCK_MTX_DECLARE(ufs_lock, &ufs_lck_grp);
+static LCK_MTX_DECLARE(ufs_var_lock, &ufs_lck_grp);
 
 static inline uint32_t
 ufs_rd(uint32_t reg)
@@ -428,9 +452,9 @@ ufs_exec_slot0(const uint8_t upiu[32], uint32_t dw0, uint32_t bytes, uint8_t *sc
 		return ufs_fail("UTRD OCS error", ocs);
 	}
 
-	/* Invalidate any speculatively prefetched cache lines so CPU sees DMA-written bytes */
+	/* Invalidate response UPIU (and bounce buffer on READ) so CPU sees DMA-written bytes */
 	FlushPoC_DcacheRegion(ufs_ucd_va + UCD_RESPONSE, 512u);
-	if (bytes > 0) {
+	if (bytes > 0 && (dw0 & UTRD_DD_MASK) == UTRD_DD_IN) {
 		FlushPoC_DcacheRegion(ufs_bounce_va, bytes);
 	}
 
@@ -449,6 +473,15 @@ ufs_exec_slot0(const uint8_t upiu[32], uint32_t dw0, uint32_t bytes, uint8_t *sc
 	}
 	if (resp[6] != 0) {
 		return ufs_fail("UPIU target response error", resp[6]);
+	}
+	if (expect == UPIU_RESPONSE && (resp[7] & 0x3fu) != 0) {
+		uint16_t dseg = ((uint16_t)resp[10] << 8) | resp[11];
+
+		if (dseg >= 18u) {
+			/* JESD220 Response UPIU data segment: 2-byte sense length + fixed-format SCSI sense */
+			printf("ufs: cmd %#x SCSI status %#x sense key=%#x asc=%#x ascq=%#x\n",
+			    upiu[16], resp[7], resp[36] & 0x0fu, resp[46], resp[47]);
+		}
 	}
 	if (scsi_st_out) {
 		*scsi_st_out = resp[7];
@@ -554,7 +587,7 @@ ufs_read_4k(uint32_t lba4k, uint32_t count)
 	upiu[13] = (uint8_t)(bytes >> 16);
 	upiu[14] = (uint8_t)(bytes >> 8);
 	upiu[15] = (uint8_t)bytes;
-	upiu[16] = 0x28;                /* SCSI READ(10) — strictly read-only */
+	upiu[16] = 0x28;                /* SCSI READ(10) */
 	upiu[18] = (uint8_t)(lba4k >> 24);
 	upiu[19] = (uint8_t)(lba4k >> 16);
 	upiu[20] = (uint8_t)(lba4k >> 8);
@@ -582,6 +615,91 @@ ufs_read_4k_retrying(uint32_t lba4k, uint32_t count)
 	    count, lba4k, ufs_failed ? ufs_failed : "?", ufs_failed_status);
 	(void)ufs_tur(UFS_LUN);
 	return ufs_read_4k(lba4k, count);
+}
+
+/*
+ * Write `count` 4096-byte UFS blocks starting at `lba4k` from ufs_bounce_va.
+ * Strictly fenced to LUN 2 and the unused tail of system_partition ([ufs_data_lba4k .. ufs_part_last_4k]);
+ * never touches system.apfs, GPT headers, or any other partition.
+ */
+static bool
+ufs_write_4k(uint32_t lba4k, uint32_t count)
+{
+	uint8_t upiu[32], st = 0;
+	uint32_t bytes = count * UFS_BLOCK;
+
+	if (!ufs_write_enabled || ufs_data_lba4k == 0 || ufs_part_last_4k < ufs_data_lba4k) {
+		return ufs_fail("writes disabled", 0);
+	}
+	if (count == 0 || bytes > UFS_BOUNCE_SIZE) {
+		return ufs_fail("invalid 4K write count", count);
+	}
+	if ((uint64_t)lba4k < ufs_data_lba4k ||
+	    (uint64_t)lba4k + (uint64_t)count > ufs_part_last_4k + 1ULL) {
+		return ufs_fail("write outside system_partition data tail", lba4k);
+	}
+
+	bzero(upiu, sizeof(upiu));
+	upiu[0] = UPIU_COMMAND;
+	upiu[1] = UPIU_FLAG_WRITE;
+	upiu[2] = UFS_LUN;
+	upiu[12] = (uint8_t)(bytes >> 24);
+	upiu[13] = (uint8_t)(bytes >> 16);
+	upiu[14] = (uint8_t)(bytes >> 8);
+	upiu[15] = (uint8_t)bytes;
+	upiu[16] = 0x2a;                /* SCSI WRITE(10) */
+	upiu[18] = (uint8_t)(lba4k >> 24);
+	upiu[19] = (uint8_t)(lba4k >> 16);
+	upiu[20] = (uint8_t)(lba4k >> 8);
+	upiu[21] = (uint8_t)lba4k;
+	upiu[23] = (uint8_t)(count >> 8);
+	upiu[24] = (uint8_t)count;
+
+	if (!ufs_exec_slot0(upiu, UTRD_CT_UFS | UTRD_DD_OUT, bytes, &st, NULL)) {
+		return false;
+	}
+	if ((st & 0x3fu) != 0) {
+		return ufs_fail("WRITE(10) SCSI status", st);
+	}
+	return true;
+}
+
+static bool
+ufs_write_4k_retrying(uint32_t lba4k, uint32_t count)
+{
+	if (ufs_write_4k(lba4k, count)) {
+		return true;
+	}
+	ufs_errors++;
+	printf("ufs: writing %u 4K blocks at %u: %s (%#x); trying again\n",
+	    count, lba4k, ufs_failed ? ufs_failed : "?", ufs_failed_status);
+	(void)ufs_tur(UFS_LUN);
+	return ufs_write_4k(lba4k, count);
+}
+
+/* Flush UFS device write cache on LUN 2 via SCSI SYNCHRONIZE CACHE(10). */
+static bool
+ufs_sync_cache(void)
+{
+	uint8_t upiu[32], st = 0;
+
+	if (!ufs_write_enabled) {
+		return true;
+	}
+	for (int attempt = 0; attempt < 2; attempt++) {
+		bzero(upiu, sizeof(upiu));
+		upiu[0] = UPIU_COMMAND;
+		upiu[2] = UFS_LUN;
+		upiu[16] = 0x35;        /* SCSI SYNCHRONIZE CACHE(10) */
+		if (ufs_exec_slot0(upiu, UTRD_CT_UFS | UTRD_DD_NONE, 0, &st, NULL) &&
+		    (st & 0x3fu) == 0) {
+			ufs_syncs++;
+			return true;
+		}
+		ufs_errors++;
+		(void)ufs_tur(UFS_LUN);
+	}
+	return ufs_fail("SYNCHRONIZE CACHE(10) failed", st);
 }
 
 static bool
@@ -720,6 +838,7 @@ ufs_find_partition(void)
 			return false;
 		}
 		ufs_lba4k = first;
+		ufs_part_last_4k = last;
 		part_blocks = last - first + 1;
 		break;
 	}
@@ -752,23 +871,66 @@ ufs_find_partition(void)
 		printf("ufs: no APFS container in %s\n", UFS_PART);
 		return false;
 	}
-	printf("ufs: %s at 4K block %llu, %llu MB of %llu MB in its APFS containers\n",
-	    UFS_PART, ufs_lba4k, at >> 20, part_bytes >> 20);
 	ufs_blocks_512 = at / 512u;
+
+	/* Unused tail inside system_partition, 1 MiB past system.apfs, for writable storage (minor 1) */
+	{
+		uint64_t apfs_end_4k = ufs_lba4k + ((at + UFS_BLOCK - 1u) / UFS_BLOCK);
+		uint64_t data_start = (apfs_end_4k + UFS_DATA_MARGIN_4K + 255ULL) & ~255ULL;
+
+		if (data_start <= ufs_part_last_4k) {
+			ufs_data_lba4k = data_start;
+			ufs_data_blocks_512 = (ufs_part_last_4k - ufs_data_lba4k + 1ULL) * 8ULL;
+		}
+	}
+	printf("ufs: %s at 4K block %llu, %llu MB APFS (ro), %llu MB data tail at 4K block %llu (%s)\n",
+	    UFS_PART, ufs_lba4k, at >> 20, (ufs_data_blocks_512 * 512ULL) >> 20,
+	    ufs_data_lba4k, (ufs_write_enabled && ufs_data_blocks_512) ? "rw" : "ro");
 	return true;
 }
 
-/* ---- BSD block/char device interface (strictly read-only) ---- */
+/* ---- BSD block/char device interface (minor 0 = RO APFS, minor 1 = RW data tail) ---- */
 
-static int
-ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused proc_t p)
+static bool
+ufs_minor_bounds(dev_t dev, uint64_t *base_4k, uint64_t *nblocks_512, bool *writable)
 {
-	return (flags & FWRITE) ? EROFS : 0;
+	int unit = minor(dev);
+
+	if (unit == 0) {
+		*base_4k = ufs_lba4k;
+		*nblocks_512 = ufs_blocks_512;
+		*writable = false;
+		return ufs_blocks_512 != 0;
+	}
+	if (unit == 1) {
+		*base_4k = ufs_data_lba4k;
+		*nblocks_512 = ufs_data_blocks_512;
+		*writable = (ufs_write_enabled != 0 && ufs_data_blocks_512 != 0);
+		return ufs_data_blocks_512 != 0;
+	}
+	return false;
 }
 
 static int
-ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
+	uint64_t base_4k, nblocks;
+	bool writable;
+
+	if (!ufs_minor_bounds(dev, &base_4k, &nblocks, &writable)) {
+		return ENXIO;
+	}
+	return ((flags & FWRITE) && !writable) ? EROFS : 0;
+}
+
+static int
+ufs_close(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
+{
+	if (minor(dev) == 1 && (flags & FWRITE) && ufs_write_enabled) {
+		lck_mtx_lock(&ufs_lock);
+		(void)ufs_sync_cache();
+		lck_mtx_unlock(&ufs_lock);
+	}
 	return 0;
 }
 
@@ -777,51 +939,112 @@ ufs_strategy(buf_t bp)
 {
 	uint64_t block = (uint64_t)buf_blkno(bp);
 	uint32_t count = buf_count(bp), done = 0;
-	uint8_t *data = (uint8_t *)buf_dataptr(bp);
-	uint64_t byte_off;
+	caddr_t mapped = NULL;
+	uint8_t *data;
+	uint64_t base_4k, nblocks, byte_off;
+	bool writable, is_read = (buf_flags(bp) & B_READ) != 0, did_map = false;
 	int error = 0;
 
-	if (!(buf_flags(bp) & B_READ)) {
-		error = EROFS;                  /* this device never writes */
+	if (!ufs_minor_bounds(buf_device(bp), &base_4k, &nblocks, &writable)) {
+		error = ENXIO;
 		goto out;
 	}
-	if (block >= ufs_blocks_512) {
+	if (!is_read && !writable) {
+		error = EROFS;
+		goto out;
+	}
+	if (block >= nblocks) {
 		buf_setresid(bp, count);
-		error = (block == ufs_blocks_512) ? 0 : EINVAL;
+		error = (block == nblocks) ? 0 : EINVAL;
 		goto out;
 	}
-	if (count > (ufs_blocks_512 - block) * 512u) {
-		count = (uint32_t)((ufs_blocks_512 - block) * 512u);
+	if (count > (nblocks - block) * 512ULL) {
+		count = (uint32_t)((nblocks - block) * 512ULL);
 	}
+	if (buf_map(bp, &mapped) != 0 || mapped == NULL) {
+		error = EIO;
+		goto out;
+	}
+	did_map = true;
+	data = (uint8_t *)mapped;
 	byte_off = block * 512ULL;
 
 	lck_mtx_lock(&ufs_lock);
-	while (done < count && error == 0) {
-		uint64_t cur = byte_off + done;
-		uint64_t lba4k = ufs_lba4k + (cur / UFS_BLOCK);
-		uint32_t intra = (uint32_t)(cur % UFS_BLOCK);
-		uint32_t rem = count - done;
-		uint32_t max_take = UFS_BOUNCE_SIZE - intra;
-		uint32_t take = rem < max_take ? rem : max_take;
-		uint32_t nblk4k = (intra + take + UFS_BLOCK - 1u) / UFS_BLOCK;
+	if (is_read) {
+		while (done < count && error == 0) {
+			uint64_t cur = byte_off + done;
+			uint64_t lba4k = base_4k + (cur / UFS_BLOCK);
+			uint32_t intra = (uint32_t)(cur % UFS_BLOCK);
+			uint32_t rem = count - done;
+			uint32_t max_take = UFS_BOUNCE_SIZE - intra;
+			uint32_t take = rem < max_take ? rem : max_take;
+			uint32_t nblk4k = (intra + take + UFS_BLOCK - 1u) / UFS_BLOCK;
 
-		if (!ufs_read_4k_retrying((uint32_t)lba4k, nblk4k)) {
-			error = EIO;
-			break;
+			if (!ufs_read_4k_retrying((uint32_t)lba4k, nblk4k)) {
+				error = EIO;
+				break;
+			}
+			memcpy(data + done, (const uint8_t *)ufs_bounce_va + intra, take);
+			ufs_reads++;
+			ufs_read_bytes += take;
+			done += take;
 		}
-		memcpy(data + done, (const uint8_t *)ufs_bounce_va + intra, take);
-		ufs_reads++;
-		ufs_read_bytes += take;
-		done += take;
+	} else {
+		while (done < count && error == 0) {
+			uint64_t cur = byte_off + done;
+			uint64_t lba4k = base_4k + (cur / UFS_BLOCK);
+			uint32_t intra = (uint32_t)(cur % UFS_BLOCK);
+			uint32_t rem = count - done;
+
+			if (intra != 0 || rem < UFS_BLOCK) {
+				/* Sub-4 KiB head/tail: atomic 4 KiB read-modify-write */
+				uint32_t take = rem < (UFS_BLOCK - intra) ? rem : (UFS_BLOCK - intra);
+
+				if (!ufs_read_4k_retrying((uint32_t)lba4k, 1u)) {
+					error = EIO;
+					break;
+				}
+				memcpy((uint8_t *)ufs_bounce_va + intra, data + done, take);
+				if (!ufs_write_4k_retrying((uint32_t)lba4k, 1u)) {
+					error = EIO;
+					break;
+				}
+				ufs_writes++;
+				ufs_write_bytes += take;
+				done += take;
+			} else {
+				/* Aligned multi-block write up to 256 KiB per WRITE(10) */
+				uint32_t nblk4k = rem / UFS_BLOCK;
+				uint32_t max_blk4k = UFS_BOUNCE_SIZE / UFS_BLOCK;
+				uint32_t take;
+
+				if (nblk4k > max_blk4k) {
+					nblk4k = max_blk4k;
+				}
+				take = nblk4k * UFS_BLOCK;
+				memcpy((uint8_t *)ufs_bounce_va, data + done, take);
+				if (!ufs_write_4k_retrying((uint32_t)lba4k, nblk4k)) {
+					error = EIO;
+					break;
+				}
+				ufs_writes++;
+				ufs_write_bytes += take;
+				done += take;
+			}
+		}
 	}
 	lck_mtx_unlock(&ufs_lock);
 
 	buf_setresid(bp, buf_count(bp) - done);
 	if (error) {
-		printf("ufs: block %llu, %u bytes: %s (%#x)\n",
+		printf("ufs: %s minor %d block %llu, %u bytes: %s (%#x)\n",
+		    is_read ? "read" : "write", minor(buf_device(bp)),
 		    block, count, ufs_failed ? ufs_failed : "?", ufs_failed_status);
 	}
 out:
+	if (did_map) {
+		buf_unmap(bp);
+	}
 	if (error) {
 		buf_seterror(bp, error);
 	}
@@ -829,8 +1052,14 @@ out:
 }
 
 static int
-ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc_t p)
+ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc_t p)
 {
+	uint64_t base_4k, nblocks;
+	bool writable;
+
+	if (!ufs_minor_bounds(dev, &base_4k, &nblocks, &writable)) {
+		return ENXIO;
+	}
 	switch (cmd) {
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = 512;
@@ -838,14 +1067,26 @@ ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __un
 	case DKIOCSETBLOCKSIZE:
 		return *(uint32_t *)data == 512 ? 0 : EINVAL;
 	case DKIOCGETBLOCKCOUNT:
-		*(uint64_t *)data = ufs_blocks_512;
+		*(uint64_t *)data = nblocks;
 		return 0;
 	case DKIOCISWRITABLE:
-		*(uint32_t *)data = 0;
+		*(uint32_t *)data = writable ? 1u : 0u;
 		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 		*(uint64_t *)data = UFS_MAX_BLOCKS_512;
 		return 0;
+	case DKIOCGETMAXBLOCKCOUNTWRITE:
+		*(uint64_t *)data = UFS_MAX_BLOCKS_512;
+		return 0;
+	case DKIOCSYNCHRONIZECACHE:
+	case DKIOCSYNCHRONIZE:
+		if (!writable) {
+			return EROFS;
+		}
+		lck_mtx_lock(&ufs_lock);
+		bool ok = ufs_sync_cache();
+		lck_mtx_unlock(&ufs_lock);
+		return ok ? 0 : EIO;
 	default:
 		return ENOTTY;
 	}
@@ -857,10 +1098,141 @@ ufs_size(__unused dev_t dev)
 	return 512;
 }
 
+/*
+ * Character-device read/write using uiomove() through a kernel staging buffer outside ufs_lock.
+ * Avoids physio() B_PHYS user-VA dereferences under ARM64 PAN and prevents lock inversion if
+ * uiomove() page-faults a user page backed by /dev/ufs0.
+ */
+static int
+ufs_uio_rw(dev_t dev, struct uio *uio, bool is_read)
+{
+	uint64_t base_4k, nblocks, dev_bytes;
+	bool writable;
+	uint8_t *stage;
+	size_t stage_sz;
+	int error = 0;
+
+	if (!ufs_minor_bounds(dev, &base_4k, &nblocks, &writable)) {
+		return ENXIO;
+	}
+	if (!is_read && !writable) {
+		return EROFS;
+	}
+	if (uio_offset(uio) < 0) {
+		return EINVAL;
+	}
+	dev_bytes = nblocks * 512ULL;
+	if ((uint64_t)uio_offset(uio) >= dev_bytes) {
+		return is_read ? 0 : ENOSPC;
+	}
+	if (uio_resid(uio) <= 0) {
+		return 0;
+	}
+
+	stage_sz = (uint64_t)uio_resid(uio) < UFS_BOUNCE_SIZE ? (size_t)uio_resid(uio) : UFS_BOUNCE_SIZE;
+	if (stage_sz < UFS_BLOCK) {
+		stage_sz = UFS_BLOCK;
+	}
+	stage = kalloc_data(stage_sz, Z_WAITOK);
+	if (stage == NULL) {
+		return ENOMEM;
+	}
+
+	while (uio_resid(uio) > 0 && error == 0) {
+		uint64_t cur = (uint64_t)uio_offset(uio);
+		uint64_t avail, rem;
+		uint64_t lba4k;
+		uint32_t intra, take;
+
+		if (cur >= dev_bytes) {
+			break;
+		}
+		avail = dev_bytes - cur;
+		rem = (uint64_t)uio_resid(uio);
+		if (rem > avail) {
+			rem = avail;
+		}
+		lba4k = base_4k + (cur / UFS_BLOCK);
+		intra = (uint32_t)(cur % UFS_BLOCK);
+
+		if (is_read) {
+			uint32_t max_take = UFS_BOUNCE_SIZE - intra;
+			uint32_t nblk4k;
+
+			if (max_take > stage_sz) {
+				max_take = (uint32_t)stage_sz;
+			}
+			take = rem < max_take ? (uint32_t)rem : max_take;
+			nblk4k = (intra + take + UFS_BLOCK - 1u) / UFS_BLOCK;
+
+			lck_mtx_lock(&ufs_lock);
+			if (!ufs_read_4k_retrying((uint32_t)lba4k, nblk4k)) {
+				error = EIO;
+			} else {
+				memcpy(stage, (const uint8_t *)ufs_bounce_va + intra, take);
+				ufs_reads++;
+				ufs_read_bytes += take;
+			}
+			lck_mtx_unlock(&ufs_lock);
+
+			if (error == 0) {
+				error = uiomove((const char *)stage, (int)take, uio);
+			}
+		} else if (intra != 0 || rem < UFS_BLOCK) {
+			take = rem < (UFS_BLOCK - intra) ? (uint32_t)rem : (UFS_BLOCK - intra);
+			error = uiomove((const char *)stage, (int)take, uio);
+			if (error == 0) {
+				lck_mtx_lock(&ufs_lock);
+				if (!ufs_read_4k_retrying((uint32_t)lba4k, 1u)) {
+					error = EIO;
+				} else {
+					memcpy((uint8_t *)ufs_bounce_va + intra, stage, take);
+					if (!ufs_write_4k_retrying((uint32_t)lba4k, 1u)) {
+						error = EIO;
+					} else {
+						ufs_writes++;
+						ufs_write_bytes += take;
+					}
+				}
+				lck_mtx_unlock(&ufs_lock);
+			}
+		} else {
+			uint32_t max_blk4k = (uint32_t)(stage_sz / UFS_BLOCK);
+			uint32_t nblk4k = (uint32_t)(rem / UFS_BLOCK);
+
+			if (nblk4k > max_blk4k) {
+				nblk4k = max_blk4k;
+			}
+			take = nblk4k * UFS_BLOCK;
+			error = uiomove((const char *)stage, (int)take, uio);
+			if (error == 0) {
+				lck_mtx_lock(&ufs_lock);
+				memcpy((uint8_t *)ufs_bounce_va, stage, take);
+				if (!ufs_write_4k_retrying((uint32_t)lba4k, nblk4k)) {
+					error = EIO;
+				} else {
+					ufs_writes++;
+					ufs_write_bytes += take;
+				}
+				lck_mtx_unlock(&ufs_lock);
+			}
+		}
+	}
+
+	kfree_data(stage, stage_sz);
+	return error;
+}
+
 static int
 ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	return physio(ufs_strategy, NULL, dev, B_READ, (u_int (*)(buf_t))ufs_size, uio, 512);
+	return ufs_uio_rw(dev, uio, true);
+}
+
+static int
+ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	return ufs_uio_rw(dev, uio, false);
 }
 
 static const struct bdevsw ufs_bdevsw = {
@@ -877,7 +1249,7 @@ static const struct cdevsw ufs_cdevsw = {
 	.d_open       = ufs_open,
 	.d_close      = ufs_close,
 	.d_read       = ufs_read,
-	.d_write      = eno_rdwrt,
+	.d_write      = ufs_write,
 	.d_ioctl      = ufs_ioctl,
 	.d_stop       = eno_stop,
 	.d_reset      = eno_reset,
@@ -889,6 +1261,99 @@ static const struct cdevsw ufs_cdevsw = {
 	.d_reserved_2 = eno_putc,
 	.d_type       = D_DISK,
 };
+
+/*
+ * Non-destructive boot self-test (ufs_write=1 ufs_write_test=1): saves the last 256 KiB of
+ * system_partition, writes 4 MiB (16 x 256 KiB), flushes cache via SYNCHRONIZE CACHE(10),
+ * reads back and verifies all 256 KiB bit-for-bit, then restores original contents and verifies.
+ */
+static void
+ufs_run_write_test(void)
+{
+	const uint32_t blks = UFS_BOUNCE_SIZE / UFS_BLOCK;
+	uint64_t test_lba4k, t0, ns;
+	uint8_t *saved = NULL, *pattern = NULL;
+	bool ok = false;
+
+	if (!ufs_write_enabled || !ufs_write_test || ufs_data_lba4k == 0 ||
+	    ufs_part_last_4k + 1ULL < ufs_data_lba4k + blks) {
+		return;
+	}
+	test_lba4k = ufs_part_last_4k + 1ULL - blks;
+	saved = kalloc_data(UFS_BOUNCE_SIZE, Z_WAITOK);
+	pattern = kalloc_data(UFS_BOUNCE_SIZE, Z_WAITOK);
+	if (saved == NULL || pattern == NULL) {
+		printf("ufs: write test skipped (no memory)\n");
+		goto out;
+	}
+	for (uint32_t i = 0; i < UFS_BOUNCE_SIZE / 4u; i++) {
+		((uint32_t *)(void *)pattern)[i] = (i * 0x9e3779b1u) ^ 0x5a5a5a5au;
+	}
+
+	lck_mtx_lock(&ufs_lock);
+	if (!ufs_read_4k_retrying((uint32_t)test_lba4k, blks)) {
+		printf("ufs: write test failed saving original blocks: %s (%#x)\n",
+		    ufs_failed ? ufs_failed : "?", ufs_failed_status);
+		goto unlock;
+	}
+	memcpy(saved, (const void *)ufs_bounce_va, UFS_BOUNCE_SIZE);
+
+	t0 = mach_absolute_time();
+	for (uint32_t round = 0; round < 16u; round++) {
+		memcpy((void *)ufs_bounce_va, pattern, UFS_BOUNCE_SIZE);
+		if (!ufs_write_4k_retrying((uint32_t)test_lba4k, blks)) {
+			printf("ufs: write test WRITE(10) failed at round %u: %s (%#x)\n",
+			    round, ufs_failed ? ufs_failed : "?", ufs_failed_status);
+			goto restore;
+		}
+	}
+	if (!ufs_sync_cache()) {
+		printf("ufs: write test SYNCHRONIZE CACHE(10) failed: %s (%#x)\n",
+		    ufs_failed ? ufs_failed : "?", ufs_failed_status);
+		goto restore;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+
+	bzero((void *)ufs_bounce_va, UFS_BOUNCE_SIZE);
+	if (!ufs_read_4k_retrying((uint32_t)test_lba4k, blks)) {
+		printf("ufs: write test readback failed: %s (%#x)\n",
+		    ufs_failed ? ufs_failed : "?", ufs_failed_status);
+		goto restore;
+	}
+	if (memcmp((const void *)ufs_bounce_va, pattern, UFS_BOUNCE_SIZE) != 0) {
+		printf("ufs: write test MISMATCH on readback at LBA %llu!\n", test_lba4k);
+		goto restore;
+	}
+	ok = true;
+
+restore:
+	memcpy((void *)ufs_bounce_va, saved, UFS_BOUNCE_SIZE);
+	if (!ufs_write_4k_retrying((uint32_t)test_lba4k, blks) || !ufs_sync_cache()) {
+		printf("ufs: write test restore failed: %s (%#x)\n",
+		    ufs_failed ? ufs_failed : "?", ufs_failed_status);
+		ok = false;
+	} else if (ok) {
+		bzero((void *)ufs_bounce_va, UFS_BOUNCE_SIZE);
+		if (!ufs_read_4k_retrying((uint32_t)test_lba4k, blks) ||
+		    memcmp((const void *)ufs_bounce_va, saved, UFS_BOUNCE_SIZE) != 0) {
+			printf("ufs: write test restore verify mismatch!\n");
+			ok = false;
+		}
+	}
+unlock:
+	lck_mtx_unlock(&ufs_lock);
+	if (ok) {
+		printf("ufs: write test OK: 4 MB in %llu ms (%llu MB/s), 256 KB sync+readback+restore bit-exact\n",
+		    ns / 1000000ULL, ns > 0 ? (4ULL * 1000000000ULL) / ns : 0ULL);
+	}
+out:
+	if (pattern) {
+		kfree_data(pattern, UFS_BOUNCE_SIZE);
+	}
+	if (saved) {
+		kfree_data(saved, UFS_BOUNCE_SIZE);
+	}
+}
 
 int
 mtk_ufs_root(dev_t *root)
@@ -903,6 +1368,8 @@ mtk_ufs_root(dev_t *root)
 	if (!hakios_board_wants(HAKIOS_HAS_UFS_UFSHCI, "emmc_root=1")) {
 		return ENXIO;
 	}
+	PE_parse_boot_argn("ufs_write", &ufs_write_enabled, sizeof(ufs_write_enabled));
+	PE_parse_boot_argn("ufs_write_test", &ufs_write_test, sizeof(ufs_write_test));
 	ufs_regs = ml_io_map(UFS_PHYS, 0x1000);
 	if (ufs_regs == 0) {
 		printf("ufs: ml_io_map(%#llx) failed\n", (uint64_t)UFS_PHYS);
@@ -929,6 +1396,8 @@ mtk_ufs_root(dev_t *root)
 	printf("ufs: 4 MB in %llu ms (%llu MB/s)\n",
 	    ns / 1000000ULL, ns > 0 ? (4ULL * 1000000000ULL) / ns : 0ULL);
 
+	ufs_run_write_test();
+
 	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
 	if (ufs_bmajor < 0 || (ufs_cmajor = cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor)) < 0) {
 		printf("ufs: no room among the devices (%d, %d)\n", ufs_bmajor, ufs_cmajor);
@@ -949,20 +1418,143 @@ mtk_ufs_devfs(void)
 	    devfs_make_node(makedev(ufs_bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmc0") == NULL) {
 		printf("ufs: no /dev nodes\n");
 	}
+	if (ufs_data_blocks_512 != 0) {
+		if (devfs_make_node(makedev(ufs_bmajor, 1), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs0s1") == NULL ||
+		    devfs_make_node(makedev(ufs_cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs0s1") == NULL ||
+		    devfs_make_node(makedev(ufs_cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin") == NULL) {
+			printf("ufs: no writable /dev nodes\n");
+		}
+	}
+}
+
+void
+mtk_ufs_shutdown_sync(void)
+{
+	if (ufs_bmajor < 0 || !ufs_write_enabled) {
+		return;
+	}
+	if (lck_mtx_try_lock(&ufs_lock)) {
+		(void)ufs_sync_cache();
+		lck_mtx_unlock(&ufs_lock);
+	}
+}
+
+/*
+ * Orderly return hook: if var_store watch registered (kern.hakios.var_save == VAR_SAVE_IDLE),
+ * ask it to flush /private/var into /dev/rufs_darwin and wait up to 25 s before halting CPUs.
+ */
+void
+hakios_var_save_on_return(void)
+{
+	uint64_t deadline;
+
+	if (ufs_bmajor < 0 || !ufs_write_enabled) {
+		return;
+	}
+	lck_mtx_lock(&ufs_var_lock);
+	if (ufs_var_save != VAR_SAVE_IDLE) {
+		lck_mtx_unlock(&ufs_var_lock);
+		return;
+	}
+	ufs_var_save = VAR_SAVE_WANTED;
+	lck_mtx_unlock(&ufs_var_lock);
+
+	printf("var_store: the run is ending; waiting for /private/var save\n");
+	deadline = ufs_deadline_ms(25000);
+	while (mach_absolute_time() < deadline) {
+		int state;
+
+		lck_mtx_lock(&ufs_var_lock);
+		state = ufs_var_save;
+		lck_mtx_unlock(&ufs_var_lock);
+		if (state == VAR_SAVE_DONE) {
+			break;
+		}
+		delay_for_interval(50, NSEC_PER_MSEC);
+	}
+	mtk_ufs_shutdown_sync();
 }
 
 static int
 ufs_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char line[160];
+	char line[200];
 
-	snprintf(line, sizeof(line), "ufs: %llu reads, %llu MB, %llu errors%s%s",
-	    ufs_reads, ufs_read_bytes >> 20, ufs_errors,
+	snprintf(line, sizeof(line),
+	    "ufs: %llu reads (%llu MB), %llu writes (%llu MB), %llu syncs, %llu errors, tail %llu MB (%s)%s%s",
+	    ufs_reads, ufs_read_bytes >> 20, ufs_writes, ufs_write_bytes >> 20, ufs_syncs, ufs_errors,
+	    (ufs_data_blocks_512 * 512ULL) >> 20, ufs_write_enabled ? "rw" : "ro",
 	    ufs_failed ? "; last: " : "", ufs_failed ? ufs_failed : "");
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
+static int
+ufs_store_bytes_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint64_t val = ufs_data_blocks_512 * 512ULL;
+
+	return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+static int
+ufs_var_busy_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val, error;
+
+	lck_mtx_lock(&ufs_var_lock);
+	val = ufs_var_busy;
+	lck_mtx_unlock(&ufs_var_lock);
+
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	lck_mtx_lock(&ufs_var_lock);
+	if (val != 0) {
+		if (ufs_var_busy) {
+			lck_mtx_unlock(&ufs_var_lock);
+			return EBUSY;
+		}
+		ufs_var_busy = 1;
+	} else {
+		ufs_var_busy = 0;
+	}
+	lck_mtx_unlock(&ufs_var_lock);
+	return 0;
+}
+
+static int
+ufs_var_save_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val, error;
+
+	lck_mtx_lock(&ufs_var_lock);
+	val = ufs_var_save;
+	lck_mtx_unlock(&ufs_var_lock);
+
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (val < VAR_SAVE_NONE || val > VAR_SAVE_DONE) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&ufs_var_lock);
+	ufs_var_save = val;
+	lck_mtx_unlock(&ufs_var_lock);
+	return 0;
+}
+
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, ufs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, ufs_sysctl, "A",
-    "the UFS block device's reads so far");
+    "the UFS block device's reads, writes, and syncs so far");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ufs_store_bytes, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    ufs_store_bytes_sysctl, "Q", "size in bytes of the writable UFS data tail (/dev/rufs_darwin)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, var_busy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    ufs_var_busy_sysctl, "I", "exclusive claim on the /private/var UFS store");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, var_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    ufs_var_save_sysctl, "I", "var_store watch handshake state");
