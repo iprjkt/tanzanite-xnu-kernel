@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.dropbear</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/sh</string>
+		<string>-c</string>
+		<string>mkdir -p /private/var/root/.ssh &amp;&amp; chmod 700 /private/var/root/.ssh &amp;&amp; if [ ! -f /private/var/root/.ssh/authorized_keys ] &amp;&amp; [ -f /hakios/var/root/.ssh/authorized_keys ]; then cp /hakios/var/root/.ssh/authorized_keys /private/var/root/.ssh/authorized_keys &amp;&amp; chmod 600 /private/var/root/.ssh/authorized_keys; fi; exec /hakios/bin/dropbear -R -E -F -p 22</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/private/var/root</string>
+		<key>PATH</key>
+		<string>/hakios/bin:/usr/sbin:/usr/bin:/sbin:/bin</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

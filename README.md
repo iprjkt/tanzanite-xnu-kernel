@@ -42,6 +42,8 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 ├── kernel/overlay/bsd/dev/mtk_ufs.c             # UFSHCI HS-G3 kernel block driver (RO system.apfs + RW xnusys data tail)
 ├── kernel/overlay/bsd/dev/mtk_audio.c           # MT6789 AFE DL1 + MT6366 DAC + dual SIPA SmartPA stereo audio driver
 ├── kernel/overlay/bsd/dev/mtk_usb.c             # MT6789 MUSB-HDRC USB 2.0 HS Composite Gadget (CDC-ECM en1 + CDC-ACM console)
+├── userland/com.hakios.dropbear.plist           # LaunchDaemon for Dropbear SSH server in root.apfs
+├── tools/mk-dropbear.sh                         # Cross-compile Dropbear + dash + toybox for iOS 16.5 arm64
 ├── patches/
 │   └── 0001-mt6789-header-v4-and-0x40000000-loader.patch
 └── scripts/
@@ -77,6 +79,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
   - **USB 2.0 High-Speed Composite Gadget (CDC-ECM + CDC-ACM)** ([`kernel/overlay/bsd/dev/mtk_usb.c`](kernel/overlay/bsd/dev/mtk_usb.c), `hakios_net.{c,h}`, `usb-musb`, `mtk_usb=1`): Native MT6789 `musb-hdrc` (`0x11200000`, `generic-tphy-v2` PHY `0x11f40000`, GICv3 SPI `160` level-high, W1C interrupt clearing, dynamic 8 KiB FIFO allocation) enumerating cleanly at **480 Mbps High-Speed** (`1d6b:0104 HakiOS Composite USB (ECM+ACM)`) with zero host driver setup:
     - **CDC-ECM USB Ethernet (`en1` ↔ host `usb0`/`enx021122334455`)**: Multi-unit `hakios_net.c` attaches `en1` alongside Wi-Fi `en0` (auto-configured UP with IPv4 `192.168.7.2/24` without overriding Wi-Fi's default route + IPv6 EUI-64 link-local `fe80::11:22ff:fe33:4456`). Verified live with bidirectional `ping6` at **0.23–0.60 ms RTT** and **0% packet loss** across standard, 1400 B multi-packet (3×512 B), and exact 1024 B ZLP boundary frames.
     - **CDC-ACM USB Serial (`/dev/ttyACM0` ↔ `/dev/hakios-usb-tty`)**: Interactive kernel console (`help`, `ping`, `status`, `net`, `reboot` with clean `var_store` save & return to HyperOS) plus userspace char device `/dev/hakios-usb-tty` and `kern.hakios.usb` sysctl.
+  - **Dropbear SSH Server + Shell & Coreutils in `root.apfs`** ([`tools/mk-dropbear.sh`](tools/mk-dropbear.sh), [`userland/com.hakios.dropbear.plist`](userland/com.hakios.dropbear.plist)): Standalone cross-compiled **Dropbear 2025.88** multi-call (`343 KB`: `dropbear`, `dbclient`/`ssh`, `dropbearkey`, `scp`, bundled `libtomcrypt`/`libtommath`, only `libSystem.B.dylib`) + **`dash` 0.5.12** (`144 KB`, `/hakios/bin/sh`) + **`toybox` 0.8.11** (`350 KB`, ~120 POSIX utilities) packed into `root.apfs` (`7.3 MB`) and auto-started on port `22` via `launchd` (`-R` auto-generated persistent ED25519 host key in `/private/var/root/.ssh`). Verified live over USB Ethernet `en1` (`fe80::11:22ff:fe33:4456` / `192.168.7.2`) with ED25519 public-key auth, `root`/`alpine` password auth, interactive PTY (`/dev/ttys000`), and `scp`.
 
 ## Usage
 

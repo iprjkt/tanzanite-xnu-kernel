@@ -5392,10 +5392,34 @@ index bc1c05b..51bac7e 100644
 +          goto err_free_kmod_dev;
 +    }
 diff --git a/userland/build.sh b/userland/build.sh
-index 2785c1d..80b28f7 100755
+index 2785c1d..7999995 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
-@@ -452,6 +452,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
+@@ -434,6 +434,23 @@ with open(path, 'w') as f:
+ 	[ -n "$QUIET" ] && : > root/etc/quiet
+ 	# the jobs the system's launchd will see (/System/Library/LaunchDaemons is a symlink to this directory)
+ 	cp com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
++	if [ -n "${DROPBEAR:-}" ] && [ ! -f obj/dropbearmulti ] && [ -x ../tools/mk-dropbear.sh ]; then
++		../tools/mk-dropbear.sh
++	fi
++	if [ -f obj/dropbearmulti ]; then
++		install -m 0755 obj/dropbearmulti root/bin/dropbearmulti
++		for cmd in dropbear dbclient ssh dropbearkey scp; do
++			ln -sf dropbearmulti "root/bin/$cmd"
++		done
++		[ -f obj/dash ] && install -m 0755 obj/dash root/bin/sh
++		if [ -f obj/toybox ]; then
++			install -m 0755 obj/toybox root/bin/toybox
++			for cmd in basename cal cat chgrp chown chmod cksum crc32 cmp comm cp mv install cpio cut date dirname du echo env expand false file find fold getconf grep egrep fgrep head iconv id groups logname whoami kill killall5 link ln logger ls mkdir mkfifo nice nl nohup od paste patch printf pwd renice rm rmdir sed sleep sort split strings tail tar tee test time touch true tty uname uniq unlink uudecode uuencode wc who xargs base64 base32 bzcat clear dos2unix unix2dos flock fmt help hexedit mcookie printenv pwdx pwgen readelf readlink realpath rev setsid sha3sum shred stat tac timeout truncate usleep uuidgen w watch which xxd yes ftpget ftpput httpd microcom netcat nc zcat hostname md5sum sha1sum sha224sum sha256sum sha384sum sha512sum mktemp seq; do
++				[ -e "root/bin/$cmd" ] || ln -sf toybox "root/bin/$cmd"
++			done
++		fi
++		[ -f com.hakios.dropbear.plist ] && cp com.hakios.dropbear.plist root/LaunchDaemons/
++	fi
+ 	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $SYSFILES/rootfs root/LaunchDaemons $IOS_JOBS
+ fi
+ # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
+@@ -452,6 +469,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
  		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
  	done
  fi
