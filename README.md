@@ -29,6 +29,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 | PMIC / Keys / RTC | MT6366 / MT6358 via `pwrap@10026000`, keypad `0x10010000`, MT6366 hardware RTC |
 | Audio | MT6789 AFE DL1 (`0x11210000`) + MT6366 PMIC DAC + dual SIPA SmartPA on I2C6 (`0x58` & `0x29`) |
 | Wi-Fi / BT | CONNSYS `connac1x` (`wifi@18000000`, `consys@18002000`, `btif@1100c000`, `soc2_2`, 6 MiB DMA window) |
+| USB Gadget | MediaTek `musb-hdrc` (`usb0@11200000`, `generic-tphy-v2` PHY `0x11f40000`, GICv3 SPI `160`), USB 2.0 HS Composite (CDC-ECM `en1` + CDC-ACM `/dev/ttyACM0`) |
 
 ## Repository Layout
 
@@ -40,6 +41,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 ├── kernel/overlay/bsd/dev/mtk_fts.c             # FocalTech FT3519T touch driver (I2C0 + APDMA + EINT9)
 ├── kernel/overlay/bsd/dev/mtk_ufs.c             # UFSHCI HS-G3 kernel block driver (RO system.apfs + RW xnusys data tail)
 ├── kernel/overlay/bsd/dev/mtk_audio.c           # MT6789 AFE DL1 + MT6366 DAC + dual SIPA SmartPA stereo audio driver
+├── kernel/overlay/bsd/dev/mtk_usb.c             # MT6789 MUSB-HDRC USB 2.0 HS Composite Gadget (CDC-ECM en1 + CDC-ACM console)
 ├── patches/
 │   └── 0001-mt6789-header-v4-and-0x40000000-loader.patch
 └── scripts/
@@ -72,6 +74,9 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
   - **Tear-Free 60 Hz Display Presentation** (`MiniIOMobileFramebuffer.cpp`): Added hardware VSync synchronization via MT6789 `OVL0_2L` `INTSTA` bit 1 (`FRAME_COMPLETE_INT`, measured **16,622–16,660 µs / 60.1 Hz**) with strict fresh-edge VBLANK waiting, replaced static strip splits with dynamic 16-row work-stealing (`OSAddAtomic`) so Cortex-A76 cores never stall on Cortex-A55, added a branchless multiply-free 64-bit SWAR `avg2()` vertical + exact 25→24 (`1125→1080`) horizontal bilinear scaler, and introduced a 10 MiB cached shadow back-buffer (`IOBufferMemoryDescriptor`) with parallel 32-row VBLANK top-to-bottom burst blit (`memcpy`) into `0xfe0d0000` — cutting driver presentation overhead from 22.5 ms down to **3.1 ms scaling + 1.5 ms VBLANK blit** (constant even on full-screen blurred App Switcher & App Library), eliminating frame skips and screen tearing without touching `OVL_L0_ADDR` (avoiding DSC line-sync distortion).
   - **Clean `'LA08'` Glyph Rendering on Mali-G57 Valhall `v9`** (`eagl.c`, `MiniIOSurface.cpp`): Expanded 2-byte `GL_LUMINANCE_ALPHA` (`0x190a`) and `GL_RG` (`0x8227`) IOSurface uploads to tightly packed `GL_RGBA` in `surface_to_texture()`, registered `'LA08'` (2 BPE) in `defaultBytesPerElement()`, and limited 64-byte row-stride rounding (`gRowAlignAsked`) to 4-byte GPU-importable surfaces — fixing corrupted icons in Control Center (Airplane, Cellular, Calculator, Camera, Flashlight) and Lock Screen shortcuts.
   - **UFS Write Support & Persistent `/private/var`** ([`kernel/overlay/bsd/dev/mtk_ufs.c`](kernel/overlay/bsd/dev/mtk_ufs.c), `var_store.c`, `hakios_input.c`, `loader_return.c`, `ufs_write=1 var_store=1`): Added SCSI `WRITE(10)` (`UTRD_DD_OUT`, ARM64 D-cache flush, 4 KiB read-modify-write for sub-4K writes, up to 256 KiB/cmd aligned writes), SCSI `SYNCHRONIZE CACHE(10)` (`DKIOCSYNCHRONIZECACHE` + auto-sync on close/shutdown), and PAN-safe `uiomove()` char-device I/O. Keeps minor `0` (`/dev/ufs0`, `system.apfs`) permanently read-only while exposing the unused **1,733 MiB** tail inside `xnusys` (1 MiB past `system.apfs`, hard-fenced to LUN 2 `[ufs_data_lba4k .. ufs_part_last_4k]`) as writable minor `1` (`/dev/ufs0s1`, `/dev/rufs0s1`, `/dev/rufs_darwin`). Verified live at **287 MB/s** (`4 MB` in `13 ms`, bit-exact sync + readback + restore) and end-to-end `/private/var` persistence across reboots (`87.8 MB` / `12,144` entries saved via `var_store` on 5-finger exit, Wi-Fi passwords & user data preserved).
+  - **USB 2.0 High-Speed Composite Gadget (CDC-ECM + CDC-ACM)** ([`kernel/overlay/bsd/dev/mtk_usb.c`](kernel/overlay/bsd/dev/mtk_usb.c), `hakios_net.{c,h}`, `usb-musb`, `mtk_usb=1`): Native MT6789 `musb-hdrc` (`0x11200000`, `generic-tphy-v2` PHY `0x11f40000`, GICv3 SPI `160` level-high, W1C interrupt clearing, dynamic 8 KiB FIFO allocation) enumerating cleanly at **480 Mbps High-Speed** (`1d6b:0104 HakiOS Composite USB (ECM+ACM)`) with zero host driver setup:
+    - **CDC-ECM USB Ethernet (`en1` ↔ host `usb0`/`enx021122334455`)**: Multi-unit `hakios_net.c` attaches `en1` alongside Wi-Fi `en0` (auto-configured UP with IPv4 `192.168.7.2/24` without overriding Wi-Fi's default route + IPv6 EUI-64 link-local `fe80::11:22ff:fe33:4456`). Verified live with bidirectional `ping6` at **0.23–0.60 ms RTT** and **0% packet loss** across standard, 1400 B multi-packet (3×512 B), and exact 1024 B ZLP boundary frames.
+    - **CDC-ACM USB Serial (`/dev/ttyACM0` ↔ `/dev/hakios-usb-tty`)**: Interactive kernel console (`help`, `ping`, `status`, `net`, `reboot` with clean `var_store` save & return to HyperOS) plus userspace char device `/dev/hakios-usb-tty` and `kern.hakios.usb` sysctl.
 
 ## Usage
 

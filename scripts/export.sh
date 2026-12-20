@@ -13,6 +13,7 @@ cp -f "$UPSTREAM/loader/ufs.h" "$ROOT/loader/ufs.h"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_fts.c" "$ROOT/kernel/overlay/bsd/dev/mtk_fts.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_ufs.c" "$ROOT/kernel/overlay/bsd/dev/mtk_ufs.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_audio.c" "$ROOT/kernel/overlay/bsd/dev/mtk_audio.c"
+cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c" "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c"
 git -C "$UPSTREAM" diff > "$PATCH"
 
-echo "exported soc/mt6789.toml, devices/tanzanite/board.toml, loader/ufs.h, mtk_fts.c, mtk_ufs.c, mtk_audio.c, and $(basename "$PATCH") ($(wc -l < "$PATCH") lines)"
+echo "exported soc/mt6789.toml, devices/tanzanite/board.toml, loader/ufs.h, mtk_fts.c, mtk_ufs.c, mtk_audio.c, mtk_usb.c, and $(basename "$PATCH") ($(wc -l < "$PATCH") lines)"

@@ -18,6 +18,7 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_fts.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_fts.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_fts.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_ufs.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_ufs.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_ufs.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_audio.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_audio.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_audio.c"
+[ -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c"
 
 for p in "$ROOT"/patches/*.patch; do
     [ -f "$p" ] || continue

@@ -12,7 +12,8 @@ soc = "mt6789"
 #   ufs-ufshci:    UFSHCI block driver on 0x11270000 (emmc_root=1, ufs_write=1 on xnusys tail)
 #   connsys-mt6631: MT6789 CONNSYS soc2_2 + MT6631 Wi-Fi/Bluetooth (connsys_step=N, connsys_bt=N)
 #   audio-mt6789:  MT6789 AFE + MT6366 PMIC DAC + dual SIPA SmartPA on I2C6 (mtk_audio=1)
-features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57", "ufs-ufshci", "connsys-mt6631", "audio-mt6789"]
+#   usb-musb:      MT6789 MUSB-HDRC USB 2.0 HS composite gadget on 0x11200000 / PHY 0x11f40000 (mtk_usb=1)
+features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57", "ufs-ufshci", "connsys-mt6631", "audio-mt6789", "usb-musb"]
 
 [loader]
 kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
@@ -62,4 +63,4 @@ design_uah = 5350000                # POWER_SUPPLY_CHARGE_FULL_DESIGN (o7_5500ma
 android_device = "tanzanite"
 cpus = 4
 seconds = 120
-bootargs = ["touchscreen=2", "buttons=2", "mtkbatt=1", "mali=1", "metal=1", "mtk_cpufreq=2", "mali_mhz=880", "mtk_audio=1", "ufs_write=1", "var_store=1"]
+bootargs = ["touchscreen=2", "buttons=2", "mtkbatt=1", "mali=1", "metal=1", "mtk_cpufreq=2", "mali_mhz=880", "mtk_audio=1", "ufs_write=1", "var_store=1", "mtk_usb=1"]
