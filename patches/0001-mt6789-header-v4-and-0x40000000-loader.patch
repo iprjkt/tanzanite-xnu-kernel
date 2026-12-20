@@ -3091,6 +3091,35 @@ index 873d0d4..867a959 100644
  		fStatSince = 0;
  	}
  	IOLockUnlock(fLock);
+diff --git a/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp b/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
+index 21d1ed4..e8a9d11 100644
+--- a/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
++++ b/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
+@@ -379,6 +379,7 @@ defaultBytesPerElement(uint32_t format)
+ 	case FOURCC('y', 'u', 'v', 'f'):
+ 	case FOURCC('L', '0', '1', '6'):
+ 	case FOURCC('L', '0', '0', 'h'):
++	case FOURCC('L', 'A', '0', '8'):
+ 		return 2;
+ 	case FOURCC('R', 'G', 'h', 'A'):
+ 		return 8;
+@@ -577,13 +578,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
+ 	if (bpr == 0) {
+ 		bpr = planeCount ? s->planes[0].bytesPerRow
+ 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
+-	} else if (planeCount == 0 && gRowAlignAsked && wrapped == NULL) {
++	} else if (planeCount == 0 && gRowAlignAsked && wrapped == NULL && bpe == 4) {
+ 		/*
+ 		 * A row as long as asked, made a multiple of 64 bytes, as IOSurface does to fit its
+ 		 * hardware (a client reads the length back, IOSurfaceGetBytesPerRow). The GPU takes a
+ 		 * surface only with rows of 64 bytes: a 710-pixel surface at 2848 bytes a row had to be
+ 		 * copied into a texture and drawn back out of one, the window server waiting for the
+-		 * GPU at every frame that drew into it (24 October).
++		 * GPU at every frame that drew into it (24 October). Only 4-byte surfaces (BGRA/RGBA)
++		 * are imported zero-copy by the GPU; keep caller-specified stride for 1/2-byte formats.
+ 		 */
+ 		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
+ 	}
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
 index e204e97..660d570 100644
 --- a/kernel/patches/0001-build.patch
@@ -4833,6 +4862,59 @@ index 2785c1d..80b28f7 100755
  # the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and so not in
  # the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1; the first phone's radio,
  # connsys_step=17, without the Qualcomm phone's firmware beside it)
+diff --git a/userland/src/eagl.c b/userland/src/eagl.c
+index 6fc484d..117891f 100644
+--- a/userland/src/eagl.c
++++ b/userland/src/eagl.c
+@@ -691,6 +691,48 @@ surface_to_texture(struct eagl *e, struct image *image)
+ 		return;
+ 	}
+ 	base = planar ? IOSurfaceGetBaseAddressOfPlane(surface, image->plane) : IOSurfaceGetBaseAddress(surface);
++	/*
++	 * Expand 2-byte GL_LUMINANCE_ALPHA (0x190a) and GL_RG (0x8227) IOSurfaces (e.g. 'LA08'
++	 * Control Center & Lock Screen glyphs) to tightly packed GL_RGBA before uploading, avoiding
++	 * 16-bit/AFBC tiling corruption on Mali Valhall v9.
++	 */
++	bool expand_la = !planar && image->type == GL_UNSIGNED_BYTE &&
++	    (image->format == 0x190a || image->format == 0x8227);
++	if (expand_la && (flipped = malloc((size_t)image->width * (size_t)image->height * 4)) != NULL) {
++		bool is_la = image->format == 0x190a;
++		for (GLsizei y = 0; y < image->height; y++) {
++			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
++			uint8_t *to = flipped + (size_t)image->width * 4 * (size_t)y;
++			for (GLsizei x = 0; x < image->width; x++) {
++				uint8_t c0 = from[(size_t)x * 2];
++				uint8_t c1 = from[(size_t)x * 2 + 1];
++				if (is_la) {
++					to[(size_t)x * 4 + 0] = c0;
++					to[(size_t)x * 4 + 1] = c0;
++					to[(size_t)x * 4 + 2] = c0;
++					to[(size_t)x * 4 + 3] = c1;
++				} else {
++					to[(size_t)x * 4 + 0] = c0;
++					to[(size_t)x * 4 + 1] = c1;
++					to[(size_t)x * 4 + 2] = 0;
++					to[(size_t)x * 4 + 3] = 255;
++				}
++			}
++		}
++		glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
++		glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
++		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++		glTexImage2D(image->to, 0, GL_RGBA, image->width, image->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, flipped);
++		glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
++		glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
++		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
++		free(flipped);
++		image->seed = IOSurfaceGetSeed(surface);
++		e->uploads++;
++		e->upload_bytes += row * (size_t)image->height;
++		return;
++	}
+ 	if ((image->invert || alpha_first) && (flipped = calloc(row, (size_t)image->height)) != NULL) {
+ 		for (GLsizei y = 0; y < image->height; y++) {
+ 			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
 diff --git a/userland/src/inject.c b/userland/src/inject.c
 index 3c667b7..896294a 100644
 --- a/userland/src/inject.c
