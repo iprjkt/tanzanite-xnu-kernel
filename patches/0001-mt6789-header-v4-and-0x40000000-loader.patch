@@ -1847,7 +1847,7 @@ index 9bc4815..83f4b67 100644
  		for (unsigned i = 0; i < 3; i++) {
  			struct key *k = &keys[i];
 diff --git a/kernel/overlay/bsd/dev/mtk_mali.c b/kernel/overlay/bsd/dev/mtk_mali.c
-index 8641f57..bdb90f4 100644
+index 8641f57..55cd900 100644
 --- a/kernel/overlay/bsd/dev/mtk_mali.c
 +++ b/kernel/overlay/bsd/dev/mtk_mali.c
 @@ -43,13 +43,14 @@ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMali
@@ -1900,8 +1900,7 @@ index 8641f57..bdb90f4 100644
  static bool
 -domain_on(unsigned i)
 +pwrap89_wait(uint32_t state)
- {
--	uint32_t con = domains[i].con, bit = domains[i].status;
++{
 +	for (uint32_t spin = 0; spin < 200000; spin++) {
 +		if (PWRAP89_FSM(rd(pwrap_base, PWRAP89_WACS2_STATUS)) == state) {
 +			return true;
@@ -1909,7 +1908,7 @@ index 8641f57..bdb90f4 100644
 +	}
 +	return false;
 +}
- 
++
 +static bool
 +pmic89_read(uint32_t reg, uint16_t *val)
 +{
@@ -1930,7 +1929,8 @@ index 8641f57..bdb90f4 100644
 +
 +static bool
 +pmic89_write(uint32_t reg, uint16_t val)
-+{
+ {
+-	uint32_t con = domains[i].con, bit = domains[i].status;
 +	bool ok = false;
 +
 +	mtk_pwrap_lock();
@@ -1942,7 +1942,7 @@ index 8641f57..bdb90f4 100644
 +	mtk_pwrap_unlock();
 +	return ok;
 +}
-+
+ 
 +static bool
 +domain_on_at(uint32_t st1, uint32_t st2, uint32_t con, uint32_t bit, bool sram)
 +{
@@ -2153,7 +2153,218 @@ index 8641f57..bdb90f4 100644
  
  	/* 5: something for it to do */
  	switch (first_jobs()) {
-@@ -871,12 +1026,13 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
+@@ -613,16 +768,26 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
+ 	uint64_t deadline;
+ 
+ 	for (int i = 0; i < 20; i++) {
+-		if ((rd(mali, at) & mask) == want) {
++		uint32_t raw = rd(mali, at);
++
++		if ((raw & mask) == want) {
+ 			return true;
+ 		}
++		if ((raw & mask) != 0 || rd(mali, 0x2000) != 0) {
++			return false;   /* job fault or MMU fault: abort immediately instead of stalling 1s */
++		}
+ 		delay(10);
+ 	}
+ 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+ 	while (mach_absolute_time() < deadline) {
+-		if ((rd(mali, at) & mask) == want) {
++		uint32_t raw = rd(mali, at);
++
++		if ((raw & mask) == want) {
+ 			return true;
+ 		}
++		if ((raw & mask) != 0 || rd(mali, 0x2000) != 0) {
++			return false;
++		}
+ 		uint64_t nap;
+ 
+ 		clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
+@@ -641,9 +806,73 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
+ #define AS_COMMAND_FLUSH_PT 4
+ #define JS0                 0x1800      /* fragment jobs; everything else goes to slot 1 */
+ #define GPU_ADDRESS_FIRST   0x01000000ull
+-#define GPU_ADDRESS_END     (1ull << 35)
++/*
++ * Keep every Mali GPU VA strictly below 4 GiB (0xf0000000 = 3,824 MiB usable): Valhall (Mali-G57)
++ * panfrost descriptors/heaps truncate or fail across 4 GiB boundaries, and a monotonic bump allocator
++ * crosses 4 GiB in ~10 minutes of heavy UI/PosterBoard use. A sorted coalescing next-fit free-list
++ * recycles unmapped ranges after TLB flush so GPU VAs never cross 4 GiB.
++ */
++#define GPU_ADDRESS_END     0xf0000000ull
++#define MALI_FREE_MAX       4096
++
++static struct {
++	uint64_t start, size;
++} mali_free[MALI_FREE_MAX];
++static uint32_t mali_free_count;
++static uint64_t mali_next_cursor = GPU_ADDRESS_FIRST;
++
++static void
++mali_va_init_locked(void)
++{
++	if (mali_free_count == 0) {
++		mali_free[0].start = GPU_ADDRESS_FIRST;
++		mali_free[0].size = GPU_ADDRESS_END - GPU_ADDRESS_FIRST;
++		mali_free_count = 1;
++		mali_next_cursor = GPU_ADDRESS_FIRST;
++	}
++}
++
++static void
++mali_va_free_locked(uint64_t addr, uint64_t span)
++{
++	uint32_t pos = 0;
+ 
+-static uint64_t next_address = GPU_ADDRESS_FIRST;
++	if (addr < GPU_ADDRESS_FIRST || span == 0 || addr + span > GPU_ADDRESS_END) {
++		return;
++	}
++	while (pos < mali_free_count && mali_free[pos].start < addr) {
++		pos++;
++	}
++	/* coalesce with left neighbor */
++	if (pos > 0 && mali_free[pos - 1].start + mali_free[pos - 1].size == addr) {
++		mali_free[pos - 1].size += span;
++		/* and also right neighbor if now touching */
++		if (pos < mali_free_count && mali_free[pos - 1].start + mali_free[pos - 1].size == mali_free[pos].start) {
++			mali_free[pos - 1].size += mali_free[pos].size;
++			for (uint32_t k = pos; k + 1 < mali_free_count; k++) {
++				mali_free[k] = mali_free[k + 1];
++			}
++			mali_free_count--;
++		}
++		return;
++	}
++	/* coalesce with right neighbor */
++	if (pos < mali_free_count && addr + span == mali_free[pos].start) {
++		mali_free[pos].start = addr;
++		mali_free[pos].size += span;
++		return;
++	}
++	/* insert new free interval */
++	if (mali_free_count >= MALI_FREE_MAX) {
++		return;
++	}
++	for (uint32_t k = mali_free_count; k > pos; k--) {
++		mali_free[k] = mali_free[k - 1];
++	}
++	mali_free[pos].start = addr;
++	mali_free[pos].size = span;
++	mali_free_count++;
++}
+ 
+ /*
+  * The last buffers handed GPU addresses, and whether they have been taken out of the tables
+@@ -720,7 +949,8 @@ describe_address(uint64_t address)
+ 
+ /* The last job that did not finish, to be repeated where the end of the log keeps it. */
+ static struct {
+-	uint32_t count, slot, raw, status, mmu, fault, fault_address;
++	uint32_t count, slot, raw, status, mmu, fault;
++	uint64_t fault_address;
+ 	uint64_t chain, transtab, walk[3];      /* the tables the GPU had, and their entries for the fault's address */
+ } last_failure;
+ 
+@@ -808,18 +1038,71 @@ mtk_mali_parameter(uint32_t which, uint64_t *value)
+ 	}
+ }
+ 
+-/* `size` bytes of GPU addresses, never given out twice: there are 32 GB of them. 0: none left. */
++/* `size` bytes of GPU addresses inside [GPU_ADDRESS_FIRST .. GPU_ADDRESS_END) (< 4 GiB). 0: none left. */
+ uint64_t
+ mtk_mali_address(uint64_t size)
+ {
+-	uint64_t address;
++	uint64_t span = (size + 0xffffull) & ~0xffffull;
++	uint64_t address = 0;
+ 
++	if (span == 0) {
++		return 0;
++	}
+ 	lck_mtx_lock(&mali_lock);
+-	address = next_address;
+-	if (address + size > GPU_ADDRESS_END) {
+-		address = 0;
+-	} else {
+-		next_address += (size + 0xffff) & ~0xffffull;   /* 64 KB between buffers: an overrun faults */
++	mali_va_init_locked();
++	/* Next-fit search starting at mali_next_cursor, then wrap from GPU_ADDRESS_FIRST */
++	for (int pass = 0; pass < 2 && address == 0; pass++) {
++		for (uint32_t i = 0; i < mali_free_count; i++) {
++			uint64_t s = mali_free[i].start;
++			uint64_t e = s + mali_free[i].size;
++
++			if (pass == 0 && e <= mali_next_cursor) {
++				continue;
++			}
++			uint64_t cand = (pass == 0 && s < mali_next_cursor) ? mali_next_cursor : s;
++
++			if (cand + span > e) {
++				continue;
++			}
++			address = cand;
++			mali_next_cursor = address + span;
++			if (mali_next_cursor >= GPU_ADDRESS_END) {
++				mali_next_cursor = GPU_ADDRESS_FIRST;
++			}
++			/* split or shrink mali_free[i] */
++			uint64_t left_sz = cand - s;
++			uint64_t right_start = cand + span;
++			uint64_t right_sz = e - right_start;
++
++			if (left_sz == 0 && right_sz == 0) {
++				for (uint32_t k = i; k + 1 < mali_free_count; k++) {
++					mali_free[k] = mali_free[k + 1];
++				}
++				mali_free_count--;
++			} else if (left_sz == 0) {
++				mali_free[i].start = right_start;
++				mali_free[i].size = right_sz;
++			} else if (right_sz == 0) {
++				mali_free[i].size = left_sz;
++			} else if (mali_free_count < MALI_FREE_MAX) {
++				mali_free[i].size = left_sz;
++				for (uint32_t k = mali_free_count; k > i + 1; k--) {
++					mali_free[k] = mali_free[k - 1];
++				}
++				mali_free[i + 1].start = right_start;
++				mali_free[i + 1].size = right_sz;
++				mali_free_count++;
++			} else {
++				/* free table full: take from interval start instead of splitting */
++				address = s;
++				mali_next_cursor = s + span;
++				mali_free[i].start = s + span;
++				mali_free[i].size -= span;
++			}
++			break;
++		}
++	}
++	if (address != 0) {
+ 		mali_recent[mali_recent_next % MALI_RECENT].address = address;
+ 		mali_recent[mali_recent_next % MALI_RECENT].size = size;
+ 		mali_recent[mali_recent_next % MALI_RECENT].freed = 0;
+@@ -833,6 +1116,8 @@ mtk_mali_address(uint64_t size)
+ void
+ mtk_mali_unmap(uint64_t gpu, uint64_t size)
+ {
++	uint64_t span = (size + 0xffffull) & ~0xffffull;
++
+ 	lck_mtx_lock(&mali_lock);
+ 	for (int i = 0; i < MALI_RECENT; i++) {
+ 		if (mali_recent[i].address == gpu && mali_recent[i].size != 0) {
+@@ -857,6 +1142,7 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
+ 	lck_mtx_lock(&mali_job_lock);                   /* an entry taken out: the TLB may hold it */
+ 	lck_mtx_lock(&mali_lock);
+ 	as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
++	mali_va_free_locked(gpu, span);                 /* safe to recycle VA only after TLB flush */
+ 	lck_mtx_unlock(&mali_lock);
+ 	lck_mtx_unlock(&mali_job_lock);
+ }
+@@ -871,12 +1157,13 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
  void
  mtk_mali_mapped(void)
  {
@@ -2169,7 +2380,7 @@ index 8641f57..bdb90f4 100644
  	lck_mtx_unlock(&mali_lock);
  	lck_mtx_unlock(&mali_job_lock);
  }
-@@ -909,6 +1065,10 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+@@ -909,6 +1196,10 @@ mtk_mali_submit(uint64_t chain, bool fragment)
  
  	lck_mtx_lock(&mali_job_lock);
  	lck_mtx_lock(&mali_lock);
@@ -2180,7 +2391,24 @@ index 8641f57..bdb90f4 100644
  	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
  	wr(mali, js + JS_HEAD_NEXT_LO, (uint32_t)chain);
  	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
-@@ -941,6 +1101,9 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+@@ -928,19 +1219,22 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+ 		last_failure.status = rd(mali, js + JS_STATUS);
+ 		last_failure.mmu = rd(mali, MMU_INT_RAWSTAT);
+ 		last_failure.fault = rd(mali, AS0 + AS_FAULTSTATUS);
+-		last_failure.fault_address = rd(mali, AS0 + 0x20);
++		last_failure.fault_address = (uint64_t)rd(mali, AS0 + 0x20) | ((uint64_t)rd(mali, AS0 + 0x24) << 32);
+ 		last_failure.chain = chain;
+ 		last_failure.transtab = rd(mali, AS0 + AS_TRANSTAB_LO) | ((uint64_t)rd(mali, AS0 + AS_TRANSTAB_HI) << 32);
+-		walk_tables(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32), last_failure.walk);
+-		printf("mali: a job on slot %u did not finish: interrupts %#x, status %#x, MMU %#x fault %#x at %#x\n", slot, raw,
++		walk_tables(last_failure.fault_address, last_failure.walk);
++		printf("mali: a job on slot %u did not finish: interrupts %#x, status %#x, MMU %#x fault %#x at %#llx\n", slot, raw,
+ 		    last_failure.status, last_failure.mmu, last_failure.fault, last_failure.fault_address);
+-		describe_address(last_failure.fault_address | ((uint64_t)rd(mali, AS0 + 0x24) << 32));
++		describe_address(last_failure.fault_address);
+ 		wr(mali, GPU_INT_CLEAR, 0xffffffffu);
+ 		wr(mali, GPU_CMD, 1);                   /* soft reset, then everything back as it was */
+ 		(void)wait_for(mali, GPU_INT_RAWSTAT, IRQ_RESET_COMPLETED, IRQ_RESET_COMPLETED, 100);
  		wr(mali, L2_PWRON, rd(mali, L2_PRESENT));
  		wr(mali, TILER_PWRON, rd(mali, TILER_PRESENT));
  		wr(mali, SHADER_PWRON, shader_mask);
@@ -2190,7 +2418,16 @@ index 8641f57..bdb90f4 100644
  		(void)wait_for(mali, SHADER_READY, shader_mask, shader_mask, 50);
  		as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
  		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
-@@ -1136,12 +1299,17 @@ mtk_mali_init(void)
+@@ -1115,7 +1409,7 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
+ 		}
+ 		if (last_failure.count != 0) {
+ 			printf("mali: the last of %u unfinished: slot %u, chain at %#llx, interrupts %#x, slot status %#x, "
+-			    "MMU interrupts %#x, fault status %#x at address %#x\n", last_failure.count, last_failure.slot,
++			    "MMU interrupts %#x, fault status %#x at address %#llx\n", last_failure.count, last_failure.slot,
+ 			    last_failure.chain, last_failure.raw, last_failure.status, last_failure.mmu, last_failure.fault,
+ 			    last_failure.fault_address);
+ 			printf("mali: the GPU's tables at %#llx (ours at %#llx); for the fault's address: %#llx, %#llx, %#llx\n",
+@@ -1136,12 +1430,17 @@ mtk_mali_init(void)
  	uint32_t on = 0;
  	thread_t thread;
  
@@ -2763,6 +3000,58 @@ index 4416986..9305bc0 100644
  __END_DECLS
  
  #endif /* _SYS_MTK_EMMC_H_ */
+diff --git a/kernel/overlay/iokit/Kernel/HakiosMali.cpp b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
+index a4b83b2..fc0667b 100644
+--- a/kernel/overlay/iokit/Kernel/HakiosMali.cpp
++++ b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
+@@ -152,6 +152,7 @@ struct mali_buffer {
+ 	MiniIOSurface * surface;
+ 	uint64_t address, size;
+ 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
++	uint32_t refs;
+ };
+ 
+ static IOLock * gMaliLock;
+@@ -334,6 +335,7 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+ 	}
+ 	OSIncrementAtomic((SInt32 *) &gMaliBuffers);
+ 	b->size = size;
++	b->refs = 1;
+ 	return b;
+ }
+ 
+@@ -409,6 +411,7 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
+ 	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
+ 		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
+ 			b = &fBuffers[i];
++			b->refs++;
+ 			request->handle = i + 1;
+ 			break;
+ 		}
+@@ -634,7 +637,22 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 	case kDrmGemClose:
+ 		b = buffer(r.close.handle);
+ 		if (b != NULL) {
+-			freeBuffer(b);
++			if (b->refs > 1) {
++				b->refs--;
++			} else {
++				uint64_t wait_seq = b->last_seq;
++				uint64_t wait_addr = b->address;
++
++				if (wait_seq != 0) {
++					IOLockUnlock(gMaliLock);
++					(void)mtk_mali_wait(wait_seq, 2ull * NSEC_PER_SEC);
++					IOLockLock(gMaliLock);
++					b = buffer(r.close.handle);
++				}
++				if (b != NULL && b->address == wait_addr) {
++					freeBuffer(b);
++				}
++			}
+ 		} else {
+ 			ret = kIOReturnNotFound;
+ 		}
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 index 873d0d4..867a959 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
@@ -5392,10 +5681,38 @@ index bc1c05b..51bac7e 100644
 +          goto err_free_kmod_dev;
 +    }
 diff --git a/userland/build.sh b/userland/build.sh
-index 2785c1d..7999995 100755
+index 2785c1d..2ebc236 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
-@@ -434,6 +434,23 @@ with open(path, 'w') as f:
+@@ -112,9 +112,11 @@ IOS_JOBS=${JOBS-"
+ # ANGELS="label ...": launch angels among them (System/Library/LaunchAngels, which init hides from launchd): the
+ # wallpaper as the system draws it wants com.apple.PosterBoard (the posters) and com.apple.PaperBoard, which SpringBoard
+ # asks for and which do not run otherwise -- the black behind the icons with sb_wallpaper=0 (run 246)
++ANGELS=${ANGELS-"com.apple.PosterBoard com.apple.PaperBoard"}
+ [ -n "$ANGELS" ] && IOS_JOBS="$IOS_JOBS $ANGELS"
+ # MORE_JOBS="label ...": other the system jobs added to the list for a run (the wallpaper's: com.apple.mediaserverd,
+-# which decodes HEIC -- the posters' pictures -- for every process)
++# which decodes HEIC -- the posters' pictures -- for every process, and ImageConversionService for poster thumbnails)
++MORE_JOBS=${MORE_JOBS-"com.apple.photos.ImageConversionService"}
+ [ -n "$MORE_JOBS" ] && IOS_JOBS="$IOS_JOBS $MORE_JOBS"
+ # DROP_JOBS="label ...": jobs left out for a run (com.apple.chronod: no widget extensions, run 326)
+ for j in $DROP_JOBS; do IOS_JOBS=$(echo " $IOS_JOBS " | tr '\n\t' '  ' | sed "s/ $j / /g"); done
+@@ -128,11 +130,10 @@ SILEO_BIN="chmod cp mkdir mv rm"
+ # (libhakios-tweaks is the tweak loader of the package manager's prefix, src/inject_tweaks.c: in
+ # SpringBoard the library above opens it, here it is named for the programs that have no library of
+ # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
+-INJECT=${INJECT-"/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system com.apple.WebKit.GPU
+-/hakios/lib/libhakios-sb.dylib SpringBoard
++INJECT=${INJECT-"/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system com.apple.WebKit.GPU com.apple.WebKit.WebContent MobileSafari BlueTool Preferences bluetoothd
++/hakios/lib/libhakios-sb.dylib SpringBoard PosterBoard PaperBoard CollectionsPoster LegacyPoster PhotosPosterProvider GradientPosterExtension EmojiPosterExtension PridePosterExtension UnityPosterExtension WeatherPoster
+ /hakios/lib/libhakios-media.dylib mediaserverd
+-/hakios/lib/libhakios-app.dylib Sileo
+-/hakios/lib/libhakios-tweaks.dylib Preferences"}
++/hakios/lib/libhakios-app.dylib Sileo"}
+ # APPLEID=1: the Apple ID / App Store libraries of ours as well (ported from origin/AppleID). Opt-in,
+ # so every other image is untouched -- like aks_keys, these change daemons (accountsd, akd, ...) that
+ # must not be touched where no sign-in happens. libhakios.mad.dylib tells mobileactivationd the
+@@ -434,6 +435,23 @@ with open(path, 'w') as f:
  	[ -n "$QUIET" ] && : > root/etc/quiet
  	# the jobs the system's launchd will see (/System/Library/LaunchDaemons is a symlink to this directory)
  	cp com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
@@ -5419,7 +5736,7 @@ index 2785c1d..7999995 100755
  	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $SYSFILES/rootfs root/LaunchDaemons $IOS_JOBS
  fi
  # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
-@@ -452,6 +469,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
+@@ -452,6 +470,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
  		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
  	done
  fi
@@ -5487,10 +5804,10 @@ index 6fc484d..117891f 100644
  		for (GLsizei y = 0; y < image->height; y++) {
  			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
 diff --git a/userland/src/inject.c b/userland/src/inject.c
-index 3c667b7..896294a 100644
+index 3c667b7..0178a5d 100644
 --- a/userland/src/inject.c
 +++ b/userland/src/inject.c
-@@ -3060,6 +3060,61 @@ bluetool_serves(void)
+@@ -3060,6 +3060,91 @@ bluetool_serves(void)
  	dispatch_main();
  }
  
@@ -5549,15 +5866,49 @@ index 3c667b7..896294a 100644
 +	}
 +}
 +
++static BOOL
++pref_ignore_logical_screen_class(__unused id self, __unused SEL selector)
++{
++	return YES;
++}
++
++static int pref_wk_hooked;
++
++static void
++pref_try_hook_wk(void)
++{
++	Method m;
++
++	if (pref_wk_hooked) {
++		return;
++	}
++	m = class_getInstanceMethod(objc_getClass("NSUserDefaults"),
++	    sel_registerName("wk_ignoreLogicalScreenClassForWallpaperBundle"));
++	if (m != NULL) {
++		method_setImplementation(m, (IMP)pref_ignore_logical_screen_class);
++		pref_wk_hooked = 1;
++	}
++}
++
++static void
++pref_image_added(__unused const struct mach_header *mh, __unused intptr_t vmaddr_slide)
++{
++	pref_try_hook_wk();
++}
++
  __attribute__((constructor))
  static void
  hakios_init(void)
-@@ -3138,16 +3193,23 @@ hakios_init(void)
+@@ -3138,16 +3223,27 @@ hakios_init(void)
  		(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strnlen(line, sizeof(line)));
  	} else if (strcmp(name, "Preferences") == 0) {
  		in_preferences = true;           /* Settings: its XPC to bluetoothd is said (Bluetooth pane, run 732) */
 +		watch_uncaught_exceptions();
 +		disable_metal_in_process(name);
++		pref_try_hook_wk();
++		if (!pref_wk_hooked) {
++			_dyld_register_func_for_add_image(pref_image_added);
++		}
  	} else if (strcmp(name, "BlueTool") == 0) {
  		bluetool_serves();
 -	} else if (strcmp(name, "com.apple.WebKit.GPU") == 0) {
@@ -5579,6 +5930,260 @@ index 3c667b7..896294a 100644
  	} else {
  		/*
  		 * Any other app we are injected into (Preferences for the Apple ID 2FA sheet, the App Store):
+diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
+index ed0d12f..7d497a5 100644
+--- a/userland/src/inject_sb.c
++++ b/userland/src/inject_sb.c
+@@ -38,6 +38,7 @@
+ #include <fcntl.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
++#include <mach-o/dyld.h>
+ #include <notify.h>
+ #include <pthread.h>
+ #include <objc/message.h>
+@@ -534,24 +535,26 @@ unlock(void)
+ }
+ 
+ /*
+- * The poster switcher: on this system release a long press on the lock screen's wallpaper shrinks it into a
+- * row of posters to choose from or customize. The row is PosterBoard's, an application scene of
+- * that process which the lock screen hosts (CSPosterSwitcherViewController, a CALayerHost of the
+- * context of PosterBoard's window over an opaque black layer). PosterBoard does lay it out -- its
+- * window has the posters, "Customize" and "+", the hosted context is that window's, the scene is
+- * in the foreground -- but the window server draws nothing of that context, with either
+- * renderer, so what is left is the black layer under it, until a swipe up takes the switcher
+- * away. Why is not known: the display is not in secure mode, SpringBoard counts the user as
+- * authenticated, the same nesting of hosted contexts works for the wallpaper itself.
+- * Until it is, the switcher is not offered, the way SpringBoard itself withholds it where it has
+- * none (an iPad, Guided Access): its policy says the capability is not there, and the long press
+- * does nothing.
++ * The poster switcher: on iOS 16 a long press on the lock screen wallpaper launches PosterBoard's
++ * switcher scene (sceneID:com.apple.PosterBoard-...) at FBSSceneSettings.level = 1.0 and hosts it
++ * inside SBCoverSheetWindow via CSPosterSwitcherViewController. However,
++ * SBMainDisplayRootWindowScenePresentationBinder (priority -10, appearanceStyle 0 = Default) ALSO
++ * adds that scene into SBRootSceneWindow ABOVE com.apple.springboard (level 0.0). Because
++ * CSPosterSwitcherViewController holds higher-priority hosting, the root binder's
++ * _UIScenePresentationView has isHosting == NO (0 sublayers), yet _updateBackgroundColor paints it
++ * with backgroundColorWhileNotHosting (opaque black), covering all of SpringBoard (including
++ * SBCoverSheetWindow and UIStatusBarWindow) with a solid black rectangle.
++ *
++ * Hiding non-hosting _UIScenePresentationViews owned by SBMainDisplayRootWindowScenePresentationBinder
++ * (and clearing their layer backgroundColor) fixes the lock screen poster switcher completely
++ * without disturbing any scene actually hosted by the root binder (e.g. com.apple.springboard).
++ * Boot-arg poster_switcher=0 still withholds the capability if desired.
+  */
+ static BOOL
+ poster_switcher_allowed(__unused id self, __unused SEL selector, id *explanation)
+ {
+ 	if (explanation != NULL) {
+-		*explanation = (id)CFSTR("the poster switcher is not shown here (see inject_sb.c)");
++		*explanation = (id)CFSTR("the poster switcher is disabled by boot-arg poster_switcher=0");
+ 	}
+ 	return NO;
+ }
+@@ -1540,26 +1543,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
+ 	return YES;
+ }
+ 
++static int wk_screen_class_hooked;
++
+ static void
+-wallpaper_any_screen_class(void)
++try_hook_wallpaper_screen_class(void)
+ {
+-	char args[1024] = "";
+-	size_t size = sizeof(args) - 1;
+-	Method method = class_getInstanceMethod(objc_getClass("NSUserDefaults"),
+-	    sel_registerName("wk_ignoreLogicalScreenClassForWallpaperBundle"));
++	Method method;
+ 
+-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "wk_screenclass=1") != NULL) {
++	if (wk_screen_class_hooked) {
+ 		return;
+ 	}
++	method = class_getInstanceMethod(objc_getClass("NSUserDefaults"),
++	    sel_registerName("wk_ignoreLogicalScreenClassForWallpaperBundle"));
+ 	if (method == NULL) {
+-		keep_line("%s: no -[NSUserDefaults wk_ignoreLogicalScreenClassForWallpaperBundle] (WallpaperKit not loaded)",
+-		    getprogname());
+ 		return;
+ 	}
+ 	method_setImplementation(method, (IMP)ignore_logical_screen_class);
++	wk_screen_class_hooked = 1;
+ 	keep_line("%s: WallpaperKit takes a wallpaper of any screen class", getprogname());
+ }
+ 
++static void
++wallpaper_image_added(__unused const struct mach_header *mh, __unused intptr_t vmaddr_slide)
++{
++	try_hook_wallpaper_screen_class();
++}
++
++static void
++wallpaper_any_screen_class(void)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "wk_screenclass=1") != NULL) {
++		return;
++	}
++	try_hook_wallpaper_screen_class();
++	if (!wk_screen_class_hooked) {
++		_dyld_register_func_for_add_image(wallpaper_image_added);
++	}
++}
++
+ /*
+  * Camera.app has no icon on the home screen (run 577): SpringBoard's icon model shows an icon whose app has a tag (SBAppTags: "still-camera") only when
+  * the tag is in its visible tags, which come from MobileGestalt's answers (venice, arkit, any-telephony, ...), and "still-camera" is not there: this
+@@ -1606,13 +1630,107 @@ show_camera_icon(unsigned seconds)
+ 	});
+ }
+ 
++#define MTL_DEVICE_ARRAY_SB     0x1e1efe9a0UL   /* Metal's static NSMutableArray *_deviceArray */
++
++extern id objc_retain(id object);
++
++static void
++disable_metal_in_poster_host(const char *name)
++{
++	char args[1024] = "";
++	size_t size = sizeof(args) - 1;
++	size_t cache_len = 0;
++	const void *cache;
++	id (*create)(void);
++	id *slot, device, array;
++
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "camtl=1") != NULL) {
++		return;
++	}
++	cache = _dyld_get_shared_cache_range(&cache_len);
++	if (cache == NULL) {
++		return;
++	}
++	slide = (uintptr_t)cache - CACHE_BASE;
++	(void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
++	create = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++	if (create == NULL || (device = create()) == NULL) {
++		return;
++	}
++	slot = (id *)(MTL_DEVICE_ARRAY_SB + slide);
++	array = *slot;
++	if (array != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(array, sel_registerName("isKindOfClass:"),
++	    objc_getClass("NSMutableArray"))) {
++		objc_retain(device);
++		((void (*)(id, SEL))objc_msgSend)(array, sel_registerName("removeAllObjects"));
++		say("hakios: metal: disabled in %s[%d] (avoids ogl-metal.mm:3308 abort)\n", name, getpid());
++	}
++}
++
++static void (*orig_scene_pv_update_bg)(id self, SEL selector);
++static void (*orig_scene_pv_set_host)(id self, SEL selector, id container);
++static void (*orig_scene_pv_did_move)(id self, SEL selector);
++
++static void
++sync_root_scene_presentation_view(id view)
++{
++	id presenter = SEND(id, view, "presenter");
++	id ident = presenter ? SEND(id, presenter, "identifier") : NULL;
++	const char *name = ident ? SEND(const char *, ident, "UTF8String") : NULL;
++	id win = SEND(id, view, "window");
++	bool is_root_binder = (name != NULL && strstr(name, "SBRootSceneWindow") != NULL) ||
++	    (win != NULL && strcmp(object_getClassName(win), "SBRootSceneWindow") == 0);
++
++	if (!is_root_binder) {
++		return;
++	}
++	/*
++	 * Check hostContainerView rather than -[presenter isHosting]: in
++	 * -[_UIScenePresenterOwner _setActivePrioritizedPresenter:], UIKit calls
++	 * [oldView setHostContainerView:nil] (which clears _hostContainerView and runs
++	 * _updateBackgroundColor) BEFORE clearing owner->_prioritizedPresenter, so
++	 * [presenter isHosting] still returns YES during deactivation.
++	 */
++	if (SEND(id, view, "hostContainerView") == NULL) {
++		id layer = SEND(id, view, "layer");
++
++		SEND1(void, view, "setHidden:", BOOL, YES);
++		if (layer != NULL) {
++			SEND1(void, layer, "setBackgroundColor:", void *, NULL);
++		}
++	} else {
++		SEND1(void, view, "setHidden:", BOOL, NO);
++	}
++}
++
++static void
++my_scene_pv_update_bg(id self, SEL selector)
++{
++	orig_scene_pv_update_bg(self, selector);
++	sync_root_scene_presentation_view(self);
++}
++
++static void
++my_scene_pv_set_host(id self, SEL selector, id container)
++{
++	orig_scene_pv_set_host(self, selector, container);
++	sync_root_scene_presentation_view(self);
++}
++
++static void
++my_scene_pv_did_move(id self, SEL selector)
++{
++	orig_scene_pv_did_move(self, selector);
++	sync_root_scene_presentation_view(self);
++}
++
+ __attribute__((constructor))
+ static void
+ hakios_springboard_init(void)
+ {
+ 	const char *name = getprogname();
+ 	size_t length = 0;
+-	IMP activation, snapshot_format, battery_lvl, battery_st, poster_switcher;
++	IMP activation, snapshot_format, battery_lvl, battery_st, poster_switcher = NULL;
+ 	int token;
+ 
+ 	if (name == NULL) {
+@@ -1628,6 +1746,9 @@ hakios_springboard_init(void)
+ 		}
+ 		poster_log();
+ 		watch_for_faults();
++		if (strcmp(name, "PosterBoard") == 0 || strcmp(name, "PaperBoard") == 0) {
++			disable_metal_in_poster_host(name);
++		}
+ 		{
+ 			/* the poster's stuck main thread only with its log (poster_log=1): its lines fill the kept ones */
+ 			char args[1024] = "";
+@@ -1674,8 +1795,24 @@ hakios_springboard_init(void)
+ 	plain_vibrancy();
+ 	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
+ 	    (IMP)lock_long_press);
+-	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
+-	    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
++	{
++		/* boot-arg poster_switcher=0: withhold lock screen long-press wallpaper switcher (default enabled) */
++		char args[1024] = "";
++		size_t arg_size = sizeof(args) - 1;
++		const char *at;
++
++		if (sysctlbyname("kern.bootargs", args, &arg_size, NULL, 0) == 0 &&
++		    (at = strstr(args, "poster_switcher=0")) != NULL && (at == args || at[-1] == ' ')) {
++			poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
++			    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
++		}
++	}
++	orig_scene_pv_update_bg = (void (*)(id, SEL))replace_method("_UIScenePresentationView",
++	    "_updateBackgroundColor", 0x189262aa8UL, (IMP)my_scene_pv_update_bg);
++	orig_scene_pv_set_host = (void (*)(id, SEL, id))replace_method("_UIScenePresentationView",
++	    "setHostContainerView:", 0x1891b15e8UL, (IMP)my_scene_pv_set_host);
++	orig_scene_pv_did_move = (void (*)(id, SEL))replace_method("_UIScenePresentationView",
++	    "didMoveToWindow", 0x18919f0a0UL, (IMP)my_scene_pv_did_move);
+ 	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
+ 	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
+ 	/*
 diff --git a/userland/src/var_store.c b/userland/src/var_store.c
 index c7fc750..940c70c 100644
 --- a/userland/src/var_store.c
