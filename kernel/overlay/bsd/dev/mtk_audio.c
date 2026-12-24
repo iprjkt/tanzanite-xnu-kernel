@@ -156,7 +156,8 @@ extern uint64_t kvtophys(vm_offset_t va);
 #define DMA_LEAD_FRAMES         960u    /* target 20 ms lead ahead of hardware DMA pointer */
 #define MAX_CHUNK_FRAMES        512u
 #define SILENCE_THRESH          8
-#define PA_IDLE_OFF_FRAMES      (HAKIOS_AUDIO_RATE / 2u) /* power off PAs after 500 ms silence */
+#define PA_WAKE_PREROLL_FRAMES  (HAKIOS_AUDIO_RATE / 10u) /* 100 ms silence pre-roll on cold PA wake */
+#define PA_IDLE_OFF_FRAMES      (HAKIOS_AUDIO_RATE * 5u)  /* power off PAs after 5 s of idle silence */
 
 /* ---- Driver State ---------------------------------------------------------------------------- */
 
@@ -175,6 +176,7 @@ static uint32_t sw_rd, sw_wr;           /* monotonic frame counters */
 static bool pa_is_on;
 static bool sipa_ch0_present, sipa_ch1_present;
 static uint32_t silent_frames;
+static uint32_t pa_warm_frames;
 static unsigned pa_log_count;
 static uint32_t audio_mode;             /* 1 = normal, 2 = + startup chime */
 static uint32_t sound_gain = 48u;       /* +6 dB pre-gain before hakios_guard (1/8 dB steps; overridable via sound_gain=) */
@@ -430,6 +432,7 @@ sipa_set_power(bool on)
 			}
 		}
 		pa_is_on = true;
+		pa_warm_frames = 0;
 		hakios_guard_attenuation(0);
 	} else {
 		hakios_guard_attenuation(HAKIOS_GUARD_SILENT);
@@ -442,6 +445,7 @@ sipa_set_power(bool on)
 			gpio_out(SIPA_CH1_RST_GPIO, false);
 		}
 		pa_is_on = false;
+		pa_warm_frames = 0;
 	}
 	if (pa_log_count < 20u) {
 		pa_log_count++;
@@ -893,15 +897,41 @@ mtk_audio_feeder(__unused void *param, __unused wait_result_t wr)
 				}
 			}
 
-			if (peak > SILENCE_THRESH) {
+			/*
+			 * Wake SIPA amplifiers as soon as an active audio stream begins (got > 0,
+			 * including mediaserverd's lead-in silence) or non-silent audio arrives.
+			 * On a cold wake-up, resync the DMA write pointer (sipa_set_power takes ~13 ms)
+			 * and pre-roll up to 100 ms of silence before the first non-silent transient so
+			 * short UI sounds like lock.caf (20-130 ms) never play into muted ramping PAs.
+			 */
+			if (got > 0 || peak > SILENCE_THRESH) {
 				silent_frames = 0;
 				if (!pa_is_on) {
 					sipa_set_power(true);
+					hw = dma_hw_frame();
+					dma_wr_frame = (hw + DMA_LEAD_FRAMES) % DMA_RING_FRAMES;
+					ahead = DMA_LEAD_FRAMES;
 				}
 			} else if (pa_is_on) {
 				silent_frames += need;
 				if (silent_frames >= PA_IDLE_OFF_FRAMES) {
 					sipa_set_power(false);
+				}
+			}
+
+			if (pa_is_on && peak > SILENCE_THRESH && pa_warm_frames < PA_WAKE_PREROLL_FRAMES) {
+				static int16_t zeros[MAX_CHUNK_FRAMES * HAKIOS_AUDIO_CHANNELS];
+				uint32_t preroll = PA_WAKE_PREROLL_FRAMES - pa_warm_frames;
+
+				while (preroll > 0) {
+					uint32_t z = preroll < MAX_CHUNK_FRAMES ? preroll : MAX_CHUNK_FRAMES;
+
+					memset(zeros, 0, z * HAKIOS_AUDIO_FRAME);
+					hakios_guard_process(zeros, z);
+					dma_write_frames(zeros, z);
+					ahead += z;
+					pa_warm_frames += z;
+					preroll -= z;
 				}
 			}
 
@@ -913,6 +943,9 @@ mtk_audio_feeder(__unused void *param, __unused wait_result_t wr)
 
 			dma_write_frames(chunk, need);
 			ahead += need;
+			if (pa_is_on && pa_warm_frames < PA_WAKE_PREROLL_FRAMES) {
+				pa_warm_frames += need;
+			}
 		}
 
 		delay_for_interval(FEED_PERIOD_MS, NSEC_PER_MSEC);

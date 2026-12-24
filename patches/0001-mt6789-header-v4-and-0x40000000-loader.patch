@@ -3053,7 +3053,7 @@ index a4b83b2..fc0667b 100644
  			ret = kIOReturnNotFound;
  		}
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 873d0d4..867a959 100644
+index 873d0d4..f4ebca2 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 @@ -300,7 +300,11 @@ class IOMobileFramebuffer : public IOService
@@ -3113,7 +3113,7 @@ index 873d0d4..867a959 100644
  	void record(MiniIOSurface * s);
  };
  
-@@ -484,38 +500,138 @@ extern "C" {
+@@ -484,38 +500,144 @@ extern "C" {
  #include "../../bsd/dev/hakios_board.h"
  }
  #define FLIP_OVL0               (hakios_board()->blocks.disp_ovl0)
@@ -3172,24 +3172,26 @@ index 873d0d4..867a959 100644
 +uint64_t
 +IOMobileFramebuffer::waitHwVsync(void)
 +{
-+	uint64_t now = mach_absolute_time(), margin, wake_early, deadline;
++	uint64_t now = mach_absolute_time(), margin, wake_early, poll_step, deadline;
++	bool phaseLocked = false;
 +
 +	if (!fHwVsync || fOvl == NULL) {
 +		return now;
 +	}
-+	nanoseconds_to_absolutetime(2500 * NSEC_PER_USEC, &margin);
-+	nanoseconds_to_absolutetime(1800 * NSEC_PER_USEC, &wake_early);
++	nanoseconds_to_absolutetime(1600 * NSEC_PER_USEC, &margin);
++	nanoseconds_to_absolutetime(1200 * NSEC_PER_USEC, &wake_early);
++	nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &poll_step);
 +	/*
-+	 * Sleep until ~1.8 ms before the next predicted VBLANK when actively tracking consecutive
-+	 * refreshes, then unconditionally clear FRAME_COMPLETE and wait for a fresh hardware edge
-+	 * so blitToPanel() NEVER starts mid-scanout on a stale latched edge.
++	 * Sleep cleanly (0% CPU) until ~1.2 ms before the next predicted hardware VBLANK edge
++	 * whenever our VSync phase is within 1 second (60 refreshes), avoiding busy-spinning a
++	 * big core on idle or animation-start frames, then clear FRAME_COMPLETE and catch the
++	 * exact fresh hardware edge so blitToPanel() never starts mid-scanout.
 +	 */
-+	if (fLastVsync != 0 && fVsyncPeriod != 0 && now >= fLastVsync && now - fLastVsync < fVsyncPeriod * 2) {
-+		uint64_t target = fLastVsync + fVsyncPeriod;
++	if (fLastVsync != 0 && fVsyncPeriod != 0 && now >= fLastVsync && now - fLastVsync < fVsyncPeriod * 60) {
++		uint64_t elapsed = now - fLastVsync;
++		uint64_t target = fLastVsync + ((elapsed / fVsyncPeriod) + 1) * fVsyncPeriod;
 +
-+		if (target <= now) {
-+			target += fVsyncPeriod;
-+		}
++		phaseLocked = true;
 +		if (target > now + margin) {
 +			clock_delay_until(target - wake_early);
 +		}
@@ -3213,7 +3215,11 @@ index 873d0d4..867a959 100644
 +			fLastVsync = edge;
 +			return edge;
 +		}
-+		IODelay(20);
++		if (phaseLocked) {
++			IODelay(20);
++		} else {
++			clock_delay_until(mach_absolute_time() + poll_step);
++		}
 +	}
 +	fLastVsync = mach_absolute_time();
 +	return fLastVsync;
@@ -3258,7 +3264,7 @@ index 873d0d4..867a959 100644
  	fFlipVA[0] = fBase;
  	fFlipVA[1] = (uint8_t *) second + offset;
  	fFlipPA[0] = scanned;
-@@ -625,11 +741,28 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -625,11 +747,28 @@ IOMobileFramebuffer::start(IOService * provider)
  		IOLog("MiniIOMobileFramebuffer: the picture one to one: %u of its %u columns, the panel's rows from %u\n",
  		    fWidth - 2 * fCropX, fWidth, (vinfo.v_height - fHeight) / 2);
  	}
@@ -3287,7 +3293,7 @@ index 873d0d4..867a959 100644
  	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
  	    fPanelWidth, fPanelHeight, fRowBytes);
  
-@@ -748,15 +881,17 @@ IOMobileFramebuffer::defaultSurface(void)
+@@ -748,15 +887,17 @@ IOMobileFramebuffer::defaultSurface(void)
  }
  
  /*
@@ -3309,7 +3315,7 @@ index 873d0d4..867a959 100644
  }
  
  /*
-@@ -783,14 +918,81 @@ struct RowJob {
+@@ -783,14 +924,81 @@ struct RowJob {
  	bool            filter, unscaled;
  };
  
@@ -3392,7 +3398,7 @@ index 873d0d4..867a959 100644
  
  	for (int32_t y = y0; y < y1; y++) {
  		const uint32_t * from;
-@@ -803,26 +1005,52 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+@@ -803,26 +1011,52 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
  		if (job->unscaled) {
  			/* not scaled at all */
  			memcpy(to + cx0, pixels + (size_t) (sy + y - py0) * stride + (size_t) (sx + cx0 - px0) * 4,
@@ -3456,7 +3462,7 @@ index 873d0d4..867a959 100644
  				}
  				from = blendRow;
  			}
-@@ -843,25 +1071,39 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+@@ -843,25 +1077,39 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
  				}
  			}
  		}
@@ -3508,7 +3514,7 @@ index 873d0d4..867a959 100644
  void
  IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  {
-@@ -874,8 +1116,8 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+@@ -874,8 +1122,8 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  	IOLockUnlock(fb->fHelperLock);
  	for (;;) {
  		const RowJob * job;
@@ -3519,7 +3525,7 @@ index 873d0d4..867a959 100644
  
  		IOLockLock(fb->fHelperLock);
  		while (fb->fHelperGeneration == done) {
-@@ -883,13 +1125,34 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+@@ -883,13 +1131,34 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  		}
  		done = fb->fHelperGeneration;
  		job = fb->fHelperJob;
@@ -3560,7 +3566,7 @@ index 873d0d4..867a959 100644
  		IOLockLock(fb->fHelperLock);
  		fb->fHelpersBusy--;
  		if (fb->fHelpersBusy == 0) {
-@@ -899,6 +1162,44 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+@@ -899,6 +1168,44 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  	}
  }
  
@@ -3605,7 +3611,7 @@ index 873d0d4..867a959 100644
  /*
   * Put a rectangle of a 32-bit surface on the screen. `dst` is in display coordinates; the
   * panel may be of another size, and the layer itself may be scaled: both are done in one
-@@ -957,19 +1258,39 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+@@ -957,19 +1264,39 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
  			fBlendRowSize = 0;
  		}
  	}
@@ -3655,7 +3661,7 @@ index 873d0d4..867a959 100644
  	}
  	job.pixels = s->pixels();
  	job.stride = s->info.bytesPerRow;
-@@ -985,18 +1306,30 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+@@ -985,18 +1312,30 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
  	job.cx1 = cx1;
  	job.filter = filter;
  	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && cx1 > cx0;     /* (cut at the sides: fbfit=3) */
@@ -3689,7 +3695,7 @@ index 873d0d4..867a959 100644
  	IOLockLock(fHelperLock);
  	while (fHelpersBusy != 0) {
  		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
-@@ -1213,7 +1546,7 @@ static IOMobileFramebuffer * gLiveFB;
+@@ -1213,7 +1552,7 @@ static IOMobileFramebuffer * gLiveFB;
  bool
  IOMobileFramebuffer::grab(uint8_t * out, uint32_t max, uint32_t * width, uint32_t * height, uint32_t * stride)
  {
@@ -3698,19 +3704,12 @@ index 873d0d4..867a959 100644
  	uint32_t w = fPanelWidth, h = fPanelHeight;
  
  	if (from == NULL || w == 0 || h == 0 || (uint64_t) w * h * 4 > max) {
-@@ -1332,43 +1665,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1332,43 +1671,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	}
  	fStatWaiting += mach_absolute_time() - began;
  	began = ready = mach_absolute_time();
 -	if (gOnTheBeat) {
 -		uint64_t period, aim, next;
--
--		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
--		aim = period * 3 / 8;
--		next = fReady;
--		fReady = began;
--		if (fBeat == 0 || began - next > period * 3 / 2) {
--			fBeat = began;
 +	/*
 +	 * With double-buffering (fFlip) or cached shadow back-buffer (fShadowBase), scale the frame
 +	 * completely off-screen first while the panel safely scans the previous frame, then wait for
@@ -3721,7 +3720,13 @@ index 873d0d4..867a959 100644
 +	if (!offscreen && gOnTheBeat) {
 +		if (fHwVsync) {
 +			uint64_t w0 = mach_absolute_time();
-+
+ 
+-		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+-		aim = period * 3 / 8;
+-		next = fReady;
+-		fReady = began;
+-		if (fBeat == 0 || began - next > period * 3 / 2) {
+-			fBeat = began;
 +			began = waitHwVsync();
 +			fStatOnBeat++;
 +			fStatBeatWait += began - w0;
@@ -3776,7 +3781,7 @@ index 873d0d4..867a959 100644
  	report = fSwapsShown < 8;
  	if (report) {
  		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
-@@ -1377,7 +1713,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1377,7 +1719,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	}
  	if (fFlip) {
  		fBase = fFlipVA[fFront ^ 1];    /* (the picture not on the panel) */
@@ -3787,11 +3792,36 @@ index 873d0d4..867a959 100644
  	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
  		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
  		int32_t src[4], dst[4];
-@@ -1426,12 +1765,50 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1426,24 +1771,86 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  			}
  		}
  	}
 +	uint64_t drawElapsed = mach_absolute_time() - drawStart;
++	bool releasedEarly = false;
++	/*
++	 * When scaling into our private cached shadow back-buffer (fShadowBase), drawLayer() has
++	 * already finished reading every source IOSurface. Release the swap slot and surfaces NOW
++	 * (before sleeping ~9 ms in waitHwVsync + 1.6 ms blit) so backboardd and Mali-G57 can
++	 * immediately begin rendering the next frame in parallel without swapchain stalls.
++	 */
++	if (fShadowBase != NULL && !fFlip && fRecBase == NULL && !gFlicker && gShot == 0) {
++		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++			if (surfaces[layer] != NULL) {
++				if (gSwapInUse) {
++					MiniIOSurfaceUse(surfaces[layer], -1);
++				}
++				MiniIOSurfaceDrop(surfaces[layer]);
++				surfaces[layer] = NULL;
++			}
++		}
++		recorded = NULL;
++		IOLockLock(fSwapLock);
++		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
++		fSwapsWaiting--;
++		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
++		IOLockUnlock(fSwapLock);
++		releasedEarly = true;
++	}
  	if (fFlip) {
 +		__builtin_arm_dsb(0xf);
 +		if (gOnTheBeat && fHwVsync) {
@@ -3836,9 +3866,30 @@ index 873d0d4..867a959 100644
 +	}
 +	fLastFrame = shown;
  	/*
- 	 * Its surfaces are on the panel now, and only now may the swap after it be handed over. Until
- 	 * 27 October this was done before the copy: the window server, which draws in turn into just
-@@ -1464,18 +1841,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+-	 * Its surfaces are on the panel now, and only now may the swap after it be handed over. Until
+-	 * 27 October this was done before the copy: the window server, which draws in turn into just
+-	 * two surfaces, began its next frame in the one being copied, and the panel showed part of one
+-	 * frame and part of the next -- 768 frames begun in a surface the display still held in run
+-	 * 228 (hakiosmetal.m counts them), the "breakcore" of every video of the Metal port.
++	 * Its surfaces are on the panel now, and only now may the swap after it be handed over
++	 * (unless already released early after copying into our private fShadowBase above).
+ 	 */
+-	IOLockLock(fSwapLock);
+-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+-	fSwapsWaiting--;
+-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+-	IOLockUnlock(fSwapLock);
++	if (!releasedEarly) {
++		IOLockLock(fSwapLock);
++		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
++		fSwapsWaiting--;
++		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
++		IOLockUnlock(fSwapLock);
++	}
+ 	if (recorded != NULL) {
+ 		record(recorded);
+ 	}
+@@ -1464,18 +1871,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  
  	/* every five seconds in which something was drawn: how many frames, and what each cost here */
  	fStatFrames++;
@@ -3861,7 +3912,7 @@ index 873d0d4..867a959 100644
  		/* the first few reports only: the measurement holds interrupts off for a millisecond */
  		static unsigned measured;
  
-@@ -1486,12 +1864,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1486,12 +1894,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  			measured++;
  			hakios_keep("MiniIOMobileFramebuffer: core %d runs at %u MHz", core, mhz);
  		}
@@ -3877,7 +3928,7 @@ index 873d0d4..867a959 100644
  		if (recorded != NULL) {
  			/* what this frame looks like, for a run nobody watches: its average colour, and how much of it is not black */
  			uint64_t sum[3] = { 0, 0, 0 };
-@@ -1558,6 +1936,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1558,6 +1966,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  		}
  		fStatFrames = 0;
  		fStatDrawing = 0;
@@ -3885,6 +3936,41 @@ index 873d0d4..867a959 100644
  		fStatSince = 0;
  	}
  	IOLockUnlock(fLock);
+@@ -1688,11 +2097,29 @@ IOMobileFramebufferUserClient::armVSync(void)
+ {
+ 	uint64_t period, now = mach_absolute_time();
+ 
+-	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+-	fVSyncTime += period;
+-	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
+-		fVSyncTime = now + period;
++	/*
++	 * Phase-lock CoreAnimation's VSync notifications to the real hardware OVL0 refresh phase
++	 * and period (~60.15 Hz) when active, preventing 60.00 Hz vs 60.15 Hz beat-drift stutters.
++	 */
++	if (fOwner != NULL && fOwner->fHwVsync && fOwner->fVsyncPeriod != 0 && fOwner->fLastVsync != 0) {
++		uint64_t base = fOwner->fLastVsync;
++
++		period = fOwner->fVsyncPeriod;
++		if (base <= now) {
++			fVSyncTime = base + ((now - base) / period + 1) * period;
++		} else {
++			fVSyncTime = base;
++		}
++		if (fVSyncTime <= now + period / 8) {
++			fVSyncTime += period;
++		}
++	} else {
++		/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
++		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
++		fVSyncTime += period;
++		if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
++			fVSyncTime = now + period;
++		}
+ 	}
+ 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+ }
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp b/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
 index 21d1ed4..e8a9d11 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
