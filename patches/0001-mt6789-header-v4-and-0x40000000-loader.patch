@@ -1614,7 +1614,7 @@ index bdb4db9..d35c577 100644
  		return;
  	}
 diff --git a/kernel/overlay/bsd/dev/mtk_keys.c b/kernel/overlay/bsd/dev/mtk_keys.c
-index 9bc4815..83f4b67 100644
+index 9bc4815..af3d163 100644
 --- a/kernel/overlay/bsd/dev/mtk_keys.c
 +++ b/kernel/overlay/bsd/dev/mtk_keys.c
 @@ -35,11 +35,27 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -1686,7 +1686,7 @@ index 9bc4815..83f4b67 100644
  	wr(pwrap, PWRAP_WACS2_CMD, (1u << 31) | (reg >> 1) << 16 | (value & 0xffff));
  	return pwrap_wait(PWRAP_FSM_IDLE);
  }
-@@ -237,9 +270,127 @@ cluster_raise(vm_offset_t apmixed, const char *name, uint32_t con1_at, uint32_t
+@@ -237,9 +270,133 @@ cluster_raise(vm_offset_t apmixed, const char *name, uint32_t con1_at, uint32_t
  
  extern bool mtk_mali_ready(void);
  
@@ -1774,8 +1774,8 @@ index 9bc4815..83f4b67 100644
 +
 +	hakios_keep("gpufreq: mt6789 cfg1 %#x (mfg_pll_sel=%u), MFGPLL CON0 %#x CON1 %#x (%u MHz) PWR %#x",
 +	    cfg1, (cfg1 >> 18) & 1u, con0, con1, pll_mhz(con1), pwr);
-+	if (mhz < 390 || mhz > 948 || !mtk_mali_ready()) {
-+		hakios_keep("gpufreq: mt6789: clock %u MHz out of 390..948 or GPU not ready; left as it is", mhz);
++	if (mhz < 390 || mhz > 1003 || !mtk_mali_ready()) {
++		hakios_keep("gpufreq: mt6789: clock %u MHz out of 390..1003 or GPU not ready; left as it is", mhz);
 +		return;
 +	}
 +	/* park mfg_pll_sel on mfg_ref_ck (0) while reprogramming MFGPLL */
@@ -1787,10 +1787,16 @@ index 9bc4815..83f4b67 100644
 +		wr(apmixed, MT6789_MFGPLL_PWR_CON0, rd(apmixed, MT6789_MFGPLL_PWR_CON0) & ~2u);
 +		delay(1);
 +	}
-+	/* posdiv=2 (/4) covers 390..948 MHz (VCO 1560..3792 MHz); VGPU/VSRAM already 850 mV >= 750 mV max */
-+	uint32_t dds = ((((mhz * 10u) * 4u) << 14) / 26u + 5u) / 10u;
++	/*
++	 * MT6789 opp-table0 stock range: 390..1003 MHz (opp00 = 1003 MHz @ 731.25 mV; preloader leaves
++	 * VGPU/VSRAM_GPU at 850 mV). Use posdiv=2 (/4) for 390..948 MHz (VCO 1560..3792 MHz) and
++	 * posdiv=1 (/2) for 949..1003 MHz (VCO 1898..2006 MHz), keeping VCO well inside 1500..3800 MHz.
++	 */
++	uint32_t posdiv_sel = mhz > 948 ? 1u : 2u;
++	uint32_t posdiv = 1u << posdiv_sel;
++	uint32_t dds = ((((mhz * 10u) * posdiv) << 14) / 26u + 5u) / 10u;
 +
-+	wr(apmixed, MT6789_MFGPLL_CON1, 0x80000000u | (2u << 24) | (dds & 0x3fffffu));
++	wr(apmixed, MT6789_MFGPLL_CON1, 0x80000000u | (posdiv_sel << 24) | (dds & 0x3fffffu));
 +	if (!(rd(apmixed, MT6789_MFGPLL_CON0) & 1u)) {
 +		wr(apmixed, MT6789_MFGPLL_CON0, rd(apmixed, MT6789_MFGPLL_CON0) | 1u);
 +	}
@@ -1814,7 +1820,7 @@ index 9bc4815..83f4b67 100644
  	vm_offset_t apmixed = ml_io_map(APMIXED_PHYS, 0x1000), topckgen = ml_io_map(TOPCKGEN_PHYS, 0x1000);
  	uint32_t vgpu = 0, vsram = 0, elr = 0, con = 0;
  
-@@ -306,6 +457,17 @@ cpufreq_set(uint32_t how)
+@@ -306,6 +463,17 @@ cpufreq_set(uint32_t how)
  {
  	vm_offset_t apmixed = ml_io_map(APMIXED_PHYS, 0x1000);
  
@@ -1832,7 +1838,7 @@ index 9bc4815..83f4b67 100644
  	/* the A75s first: the window server and SpringBoard run there (core_order) */
  	if (cluster_raise(apmixed, "A75s", ARMPLL_L_CON1, MT6358_VPROC11_ELR0, MT6358_VPROC11_DBG0, MT6358_VSRAM_CON0,
  	    MT6358_VSRAM11_DBG0, MT6358_VSRAM11_TRACK, 2000, 0, how >= 2 ? 94 + 2 : 0)) {
-@@ -348,13 +510,20 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
+@@ -348,13 +516,20 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
  	}
  
  	for (unsigned tick = 1;; tick++) {
@@ -1858,10 +1864,26 @@ index 9bc4815..83f4b67 100644
  		for (unsigned i = 0; i < 3; i++) {
  			struct key *k = &keys[i];
 diff --git a/kernel/overlay/bsd/dev/mtk_mali.c b/kernel/overlay/bsd/dev/mtk_mali.c
-index 8641f57..55cd900 100644
+index 8641f57..aa2f9e3 100644
 --- a/kernel/overlay/bsd/dev/mtk_mali.c
 +++ b/kernel/overlay/bsd/dev/mtk_mali.c
-@@ -43,13 +43,14 @@ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMali
+@@ -21,6 +21,7 @@
+  * says how far it got: 6 means every step above worked.
+  */
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>
+@@ -37,19 +38,22 @@ extern uint64_t kvtophys(vm_offset_t va);
+ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ extern vm_offset_t phystokv(uint64_t pa);
+ extern void HakiosMaliStart(void);
++extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
++    void (*handler)(void *context, uint32_t intid), void *context);
+ extern uint32_t gMaliClients, gMaliBuffers, gMaliSubmits, gMaliFailed, gMaliShown;   /* HakiosMali.cpp */
+ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMaliMade[32];
+ 
  #define TOPCKGEN_PHYS           ((vm_offset_t)hakios_board()->blocks.topckgen)
  #define INFRACFG_PHYS           ((vm_offset_t)hakios_board()->blocks.infracfg_ao)
  #define SPM_PHYS                ((vm_offset_t)hakios_board()->blocks.spm)
@@ -1878,7 +1900,15 @@ index 8641f57..55cd900 100644
  
  SYSCTL_UINT(_kern_hakios, OID_AUTO, mali, CTLFLAG_RD | CTLFLAG_LOCKED, &reached, 0,
      "how far the Mali came up: 6 is a job run through page tables");
-@@ -280,26 +281,100 @@ static const struct {
+@@ -205,7 +209,6 @@ static uint32_t gl_said, gl_middle;
+  */
+ extern void *cpu_to_processor(int cpu);
+ extern void *thread_bind(void *processor);
+-extern int thread_block(void *continuation);
+ extern unsigned int real_ncpus;
+ 
+ static int
+@@ -280,26 +283,100 @@ static const struct {
  	{ "MFG_CORE1", 0x310, 1u << 13, true },
  };
  
@@ -1922,7 +1952,8 @@ index 8641f57..55cd900 100644
 +
 +static bool
 +pmic89_read(uint32_t reg, uint16_t *val)
-+{
+ {
+-	uint32_t con = domains[i].con, bit = domains[i].status;
 +	bool ok = false;
 +
 +	mtk_pwrap_lock();
@@ -1937,11 +1968,10 @@ index 8641f57..55cd900 100644
 +	mtk_pwrap_unlock();
 +	return ok;
 +}
-+
+ 
 +static bool
 +pmic89_write(uint32_t reg, uint16_t val)
- {
--	uint32_t con = domains[i].con, bit = domains[i].status;
++{
 +	bool ok = false;
 +
 +	mtk_pwrap_lock();
@@ -1953,7 +1983,7 @@ index 8641f57..55cd900 100644
 +	mtk_pwrap_unlock();
 +	return ok;
 +}
- 
++
 +static bool
 +domain_on_at(uint32_t st1, uint32_t st2, uint32_t con, uint32_t bit, bool sram)
 +{
@@ -1983,7 +2013,7 @@ index 8641f57..55cd900 100644
  /* ---- the GPU's registers (Linux drivers/gpu/drm/panfrost/panfrost_regs.h) ---- */
  
  #define GPU_ID              0x000
-@@ -316,6 +391,9 @@ domain_on(unsigned i)
+@@ -316,6 +393,9 @@ domain_on(unsigned i)
  #define SHADER_PWRON        0x180
  #define TILER_PWRON         0x190
  #define L2_PWRON            0x1a0
@@ -1993,7 +2023,7 @@ index 8641f57..55cd900 100644
  #define IRQ_RESET_COMPLETED (1u << 8)
  
  #define JOB_INT_RAWSTAT     0x1000
-@@ -422,6 +500,7 @@ as0_update(uint64_t transtab, uint32_t transcfg)
+@@ -422,6 +502,7 @@ as0_update(uint64_t transtab, uint32_t transcfg)
   * every five seconds in the window server (run 139, 26 October). Taking a buffer out still updates.
   */
  static int mali_fastmap = 1;
@@ -2001,7 +2031,7 @@ index 8641f57..55cd900 100644
  #define TRANSCFG_AARCH64_4K (mali_fastmap ? TRANSCFG_WALK_NC : TRANSCFG_WALK_WB)
  
  static uint64_t *pt_top;
-@@ -474,6 +553,7 @@ map_page(uint64_t gpu, uint64_t phys)
+@@ -474,6 +555,7 @@ map_page(uint64_t gpu, uint64_t phys)
  	entry = &bottom[(gpu >> 12) & 511];
  	*entry = (phys & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
  	FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
@@ -2009,7 +2039,7 @@ index 8641f57..55cd900 100644
  	return true;
  }
  
-@@ -513,39 +593,109 @@ first_jobs(void)
+@@ -513,39 +595,109 @@ first_jobs(void)
  static void
  mali_up(void)
  {
@@ -2138,7 +2168,7 @@ index 8641f57..55cd900 100644
  	wr(mali, GPU_INT_MASK, 0);
  	wr(mali, GPU_INT_CLEAR, 0xffffffffu);
  	wr(mali, GPU_CMD, 1);                   /* soft reset */
-@@ -557,15 +707,20 @@ mali_up(void)
+@@ -557,15 +709,20 @@ mali_up(void)
  	wr(mali, L2_PWRON, l2);
  	wr(mali, TILER_PWRON, tiler);
  	wr(mali, SHADER_PWRON, shaders);
@@ -2164,20 +2194,71 @@ index 8641f57..55cd900 100644
  
  	/* 5: something for it to do */
  	switch (first_jobs()) {
-@@ -613,16 +768,26 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
- 	uint64_t deadline;
+@@ -599,51 +756,173 @@ static LCK_MTX_DECLARE(mali_lock, &mali_lock_group);
+  */
+ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
  
- 	for (int i = 0; i < 20; i++) {
++#define MMU_INT_RAWSTAT     0x2000
++#define MMU_INT_CLEAR       0x2004
++#define MMU_INT_MASK        0x2008
++/* MT6789 Mali-G57 GICv3 SPIs from tanzanite fdt.dtb (/soc/mali@13000000: MMU=0x18d, JOB=0x18e) */
++#define MALI_G57_MMU_INTID  (32u + 0x18du)
++#define MALI_G57_JOB_INTID  (32u + 0x18eu)
++
+ /*
+- * Until a job is done, without keeping a core busy: a moment of polling for the short ones, then
+- * asleep 200 us at a time. The wait used to spin (delay(10) in a loop) for as long as the GPU
+- * worked -- a whole core of the four lost to every frame's rendering.
++ * Until a job is done, without keeping a core busy: a short poll for tiny vertex/tiler chains
++ * (~50 us), then sleep on mali_wait_event woken in <5 us by the GPU's real GICv3 JOB_IRQ/MMU_IRQ
++ * (falling back to 200 us timed sleeps on boards without an attached Mali IRQ).
+  */
+ static int mali_wait_event;
+ static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
++static bool mali_irq_attached;
++static uint64_t mali_job_irqs, mali_mmu_irqs;
++
++static void
++mali_job_irq_handler(__unused void *context, __unused uint32_t intid)
++{
++	/* Mask at the GPU to quiet the level-triggered SPI immediately; wait_job() reads RAWSTAT. */
++	wr(mali, JOB_INT_MASK, 0);
++	mali_job_irqs++;
++	thread_wakeup((event_t)&mali_wait_event);
++}
++
++static void
++mali_mmu_irq_handler(__unused void *context, __unused uint32_t intid)
++{
++	wr(mali, MMU_INT_MASK, 0);
++	mali_mmu_irqs++;
++	thread_wakeup((event_t)&mali_wait_event);
++}
+ 
+ static bool
+-wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
++wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms, bool fragment)
+ {
+ 	uint64_t deadline;
++	/*
++	 * Tiny vertex/tiler chains (~45 us) finish inside a brief 48 us poll without IRQ overhead;
++	 * fragment chains (~400+ us) sleep almost immediately on GICv3 JOB_IRQ to keep CPU cores free.
++	 */
++	int spins = (mali_irq_attached && fragment) ? 2 : 12;
+ 
+-	for (int i = 0; i < 20; i++) {
 -		if ((rd(mali, at) & mask) == want) {
++	for (int i = 0; i < spins; i++) {
 +		uint32_t raw = rd(mali, at);
 +
 +		if ((raw & mask) == want) {
  			return true;
  		}
-+		if ((raw & mask) != 0 || rd(mali, 0x2000) != 0) {
+-		delay(10);
++		if ((raw & mask) != 0 || rd(mali, MMU_INT_RAWSTAT) != 0) {
 +			return false;   /* job fault or MMU fault: abort immediately instead of stalling 1s */
 +		}
- 		delay(10);
++		delay(4);
  	}
  	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
  	while (mach_absolute_time() < deadline) {
@@ -2187,13 +2268,48 @@ index 8641f57..55cd900 100644
 +		if ((raw & mask) == want) {
  			return true;
  		}
-+		if ((raw & mask) != 0 || rd(mali, 0x2000) != 0) {
+-		uint64_t nap;
++		if ((raw & mask) != 0 || rd(mali, MMU_INT_RAWSTAT) != 0) {
 +			return false;
 +		}
- 		uint64_t nap;
++		if (mali_irq_attached && at == JOB_INT_RAWSTAT) {
++			/*
++			 * Register on the wait queue BEFORE unmasking JOB_INT_MASK/MMU_INT_MASK so an IRQ
++			 * arriving right after the status check wakes us immediately without losing the wakeup.
++			 */
++			assert_wait_deadline((event_t)&mali_wait_event, THREAD_UNINT, deadline);
++			wr(mali, MMU_INT_MASK, 0xffffffffu);
++			wr(mali, JOB_INT_MASK, mask);
++			raw = rd(mali, at);
++			if ((raw & mask) != 0 || rd(mali, MMU_INT_RAWSTAT) != 0) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			} else {
++				(void)thread_block(THREAD_CONTINUE_NULL);
++			}
++			wr(mali, JOB_INT_MASK, 0);
++			wr(mali, MMU_INT_MASK, 0);
++		} else {
++			uint64_t nap;
  
- 		clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
-@@ -641,9 +806,73 @@ wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
+-		clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
+-		lck_mtx_lock(&mali_wait_lock);
+-		(void)lck_mtx_sleep_deadline(&mali_wait_lock, LCK_SLEEP_DEFAULT, (event_t)&mali_wait_event, THREAD_UNINT, nap);
+-		lck_mtx_unlock(&mali_wait_lock);
++			clock_interval_to_deadline(200, NSEC_PER_USEC, &nap);
++			lck_mtx_lock(&mali_wait_lock);
++			(void)lck_mtx_sleep_deadline(&mali_wait_lock, LCK_SLEEP_DEFAULT,
++			    (event_t)&mali_wait_event, THREAD_UNINT, nap);
++			lck_mtx_unlock(&mali_wait_lock);
++		}
+ 	}
+ 	return (rd(mali, at) & mask) == want;
+ }
+ 
+-#define MMU_INT_RAWSTAT     0x2000
+-#define MMU_INT_CLEAR       0x2004
+ #define AS_LOCKADDR_LO      0x10
+ #define AS_LOCKADDR_HI      0x14
+ #define AS_COMMAND_LOCK     2
  #define AS_COMMAND_FLUSH_PT 4
  #define JS0                 0x1800      /* fragment jobs; everything else goes to slot 1 */
  #define GPU_ADDRESS_FIRST   0x01000000ull
@@ -2206,7 +2322,8 @@ index 8641f57..55cd900 100644
 + */
 +#define GPU_ADDRESS_END     0xf0000000ull
 +#define MALI_FREE_MAX       4096
-+
+ 
+-static uint64_t next_address = GPU_ADDRESS_FIRST;
 +static struct {
 +	uint64_t start, size;
 +} mali_free[MALI_FREE_MAX];
@@ -2228,8 +2345,7 @@ index 8641f57..55cd900 100644
 +mali_va_free_locked(uint64_t addr, uint64_t span)
 +{
 +	uint32_t pos = 0;
- 
--static uint64_t next_address = GPU_ADDRESS_FIRST;
++
 +	if (addr < GPU_ADDRESS_FIRST || span == 0 || addr + span > GPU_ADDRESS_END) {
 +		return;
 +	}
@@ -2269,7 +2385,7 @@ index 8641f57..55cd900 100644
  
  /*
   * The last buffers handed GPU addresses, and whether they have been taken out of the tables
-@@ -720,7 +949,8 @@ describe_address(uint64_t address)
+@@ -720,7 +999,8 @@ describe_address(uint64_t address)
  
  /* The last job that did not finish, to be repeated where the end of the log keeps it. */
  static struct {
@@ -2279,7 +2395,7 @@ index 8641f57..55cd900 100644
  	uint64_t chain, transtab, walk[3];      /* the tables the GPU had, and their entries for the fault's address */
  } last_failure;
  
-@@ -808,18 +1038,71 @@ mtk_mali_parameter(uint32_t which, uint64_t *value)
+@@ -808,18 +1088,71 @@ mtk_mali_parameter(uint32_t which, uint64_t *value)
  	}
  }
  
@@ -2358,7 +2474,7 @@ index 8641f57..55cd900 100644
  		mali_recent[mali_recent_next % MALI_RECENT].address = address;
  		mali_recent[mali_recent_next % MALI_RECENT].size = size;
  		mali_recent[mali_recent_next % MALI_RECENT].freed = 0;
-@@ -833,6 +1116,8 @@ mtk_mali_address(uint64_t size)
+@@ -833,6 +1166,8 @@ mtk_mali_address(uint64_t size)
  void
  mtk_mali_unmap(uint64_t gpu, uint64_t size)
  {
@@ -2367,7 +2483,7 @@ index 8641f57..55cd900 100644
  	lck_mtx_lock(&mali_lock);
  	for (int i = 0; i < MALI_RECENT; i++) {
  		if (mali_recent[i].address == gpu && mali_recent[i].size != 0) {
-@@ -857,6 +1142,7 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
+@@ -857,6 +1192,7 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
  	lck_mtx_lock(&mali_job_lock);                   /* an entry taken out: the TLB may hold it */
  	lck_mtx_lock(&mali_lock);
  	as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
@@ -2375,7 +2491,7 @@ index 8641f57..55cd900 100644
  	lck_mtx_unlock(&mali_lock);
  	lck_mtx_unlock(&mali_job_lock);
  }
-@@ -871,12 +1157,13 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
+@@ -871,12 +1207,13 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
  void
  mtk_mali_mapped(void)
  {
@@ -2391,7 +2507,7 @@ index 8641f57..55cd900 100644
  	lck_mtx_unlock(&mali_lock);
  	lck_mtx_unlock(&mali_job_lock);
  }
-@@ -909,6 +1196,10 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+@@ -909,6 +1246,10 @@ mtk_mali_submit(uint64_t chain, bool fragment)
  
  	lck_mtx_lock(&mali_job_lock);
  	lck_mtx_lock(&mali_lock);
@@ -2402,7 +2518,16 @@ index 8641f57..55cd900 100644
  	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
  	wr(mali, js + JS_HEAD_NEXT_LO, (uint32_t)chain);
  	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
-@@ -928,19 +1219,22 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+@@ -917,7 +1258,7 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+ 	wr(mali, js + JS_CONFIG_NEXT, JS_CONFIG);
+ 	wr(mali, js + JS_COMMAND_NEXT, 1);
+ 	lck_mtx_unlock(&mali_lock);
+-	finished = wait_job(JOB_INT_RAWSTAT, (1u << slot) | (1u << (slot + 16)), 1u << slot, 1000);
++	finished = wait_job(JOB_INT_RAWSTAT, (1u << slot) | (1u << (slot + 16)), 1u << slot, 1000, fragment);
+ 	lck_mtx_lock(&mali_lock);
+ 	if (!finished) {
+ 		raw = rd(mali, JOB_INT_RAWSTAT);
+@@ -928,19 +1269,22 @@ mtk_mali_submit(uint64_t chain, bool fragment)
  		last_failure.status = rd(mali, js + JS_STATUS);
  		last_failure.mmu = rd(mali, MMU_INT_RAWSTAT);
  		last_failure.fault = rd(mali, AS0 + AS_FAULTSTATUS);
@@ -2429,7 +2554,45 @@ index 8641f57..55cd900 100644
  		(void)wait_for(mali, SHADER_READY, shader_mask, shader_mask, 50);
  		as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
  		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
-@@ -1115,7 +1409,7 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
+@@ -960,7 +1304,7 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+  * server waiting for the GPU at every one of them, the processor and the GPU taking turns (24
+  * October, 11 to 17 ms a frame of the processor's).
+  */
+-#define MALI_QUEUE      64
++#define MALI_QUEUE      512
+ static struct {
+ 	uint64_t chain, seq, queued;
+ 	bool fragment;
+@@ -1096,13 +1440,26 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
+ 	mali_up();
+ 	printf("mali: came up to step %u of 6\n", reached);
+ 	if (reached >= 6) {
++		if (hakios_board_has(HAKIOS_HAS_GPU_MALI_G57)) {
++			wr(mali, JOB_INT_MASK, 0);
++			wr(mali, MMU_INT_MASK, 0);
++			wr(mali, JOB_INT_CLEAR, 0xffffffffu);
++			wr(mali, MMU_INT_CLEAR, 0xffffffffu);
++			if (gic_v3_spi_attach(MALI_G57_JOB_INTID, false, mali_job_irq_handler, NULL) == KERN_SUCCESS &&
++			    gic_v3_spi_attach(MALI_G57_MMU_INTID, false, mali_mmu_irq_handler, NULL) == KERN_SUCCESS) {
++				mali_irq_attached = true;
++				hakios_keep("mali: GICv3 JOB_IRQ (%u) & MMU_IRQ (%u) attached",
++				    MALI_G57_JOB_INTID, MALI_G57_MMU_INTID);
++			}
++		}
+ 		HakiosMaliStart();             /* programs can have it now (iokit/Kernel/HakiosMali.cpp) */
+ 	}
+ 	for (;;) {
+ 		delay(60 * 1000 * 1000);
+-		printf("mali: step %u of 6; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), %u pictures shown\n",
++		printf("mali: step %u of 6; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), %u pictures shown; "
++		    "irqs job=%llu mmu=%llu\n",
+ 		    reached, user_said, user_said == 1 ? " -- a program ran a job on the GPU" : "", gMaliClients, gMaliBuffers,
+-		    gMaliSubmits, gMaliFailed, gMaliShown);
++		    gMaliSubmits, gMaliFailed, gMaliShown, mali_job_irqs, mali_mmu_irqs);
+ 		lck_mtx_lock(&kept_lock);
+ 		for (uint32_t i = kept_next > KEPT_LINES ? kept_next - KEPT_LINES : 0; i < kept_next; i++) {
+ 			printf("kept: %s\n", kept_lines[i % KEPT_LINES]);
+@@ -1115,7 +1472,7 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
  		}
  		if (last_failure.count != 0) {
  			printf("mali: the last of %u unfinished: slot %u, chain at %#llx, interrupts %#x, slot status %#x, "
@@ -2438,7 +2601,7 @@ index 8641f57..55cd900 100644
  			    last_failure.chain, last_failure.raw, last_failure.status, last_failure.mmu, last_failure.fault,
  			    last_failure.fault_address);
  			printf("mali: the GPU's tables at %#llx (ours at %#llx); for the fault's address: %#llx, %#llx, %#llx\n",
-@@ -1136,12 +1430,17 @@ mtk_mali_init(void)
+@@ -1136,12 +1493,17 @@ mtk_mali_init(void)
  	uint32_t on = 0;
  	thread_t thread;
  
@@ -3016,10 +3179,10 @@ index 4416986..9305bc0 100644
  
  #endif /* _SYS_MTK_EMMC_H_ */
 diff --git a/kernel/overlay/iokit/Kernel/HakiosMali.cpp b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
-index a4b83b2..fc0667b 100644
+index a4b83b2..3145a56 100644
 --- a/kernel/overlay/iokit/Kernel/HakiosMali.cpp
 +++ b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
-@@ -152,6 +152,7 @@ struct mali_buffer {
+@@ -152,9 +152,11 @@ struct mali_buffer {
  	MiniIOSurface * surface;
  	uint64_t address, size;
  	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
@@ -3027,7 +3190,47 @@ index a4b83b2..fc0667b 100644
  };
  
  static IOLock * gMaliLock;
-@@ -334,6 +335,7 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
++static IOLock * gSurfaceSeqLock;
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+@@ -187,6 +189,7 @@ HakiosMaliStart(void)
+ 	HakiosMali * gpu;
+ 
+ 	gMaliLock = IOLockAlloc();
++	gSurfaceSeqLock = IOLockAlloc();
+ 	gpu = OSTypeAlloc(HakiosMali);
+ 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
+ 		OSSafeReleaseNULL(gpu);
+@@ -210,13 +213,23 @@ HakiosMaliStart(void)
+ bool
+ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ {
+-	for (uint64_t waited = 0; surface->maliSeq == ~0ull && waited < milliseconds * 1000; waited += 200) {
+-		delay(200);
++	if (surface->maliSeq == ~0ull && gSurfaceSeqLock != NULL) {
++		AbsoluteTime deadline;
++
++		clock_interval_to_deadline((uint32_t) milliseconds, kMillisecondScale, &deadline);
++		IOLockLock(gSurfaceSeqLock);
++		while (surface->maliSeq == ~0ull && mach_absolute_time() < deadline) {
++			if (IOLockSleepDeadline(gSurfaceSeqLock, &surface->maliSeq, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
++		IOLockUnlock(gSurfaceSeqLock);
+ 	}
+-	if (surface->maliSeq == ~0ull) {
++	uint64_t seq = surface->maliSeq;
++	if (seq == ~0ull) {
+ 		return false;
+ 	}
+-	if (surface->maliSeq != 0 && !mtk_mali_wait(surface->maliSeq, milliseconds * NSEC_PER_MSEC)) {
++	if (seq != 0 && !mtk_mali_wait(seq, milliseconds * NSEC_PER_MSEC)) {
+ 		return false;
+ 	}
+ 	return true;
+@@ -334,6 +347,7 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
  	}
  	OSIncrementAtomic((SInt32 *) &gMaliBuffers);
  	b->size = size;
@@ -3035,7 +3238,7 @@ index a4b83b2..fc0667b 100644
  	return b;
  }
  
-@@ -409,6 +411,7 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
+@@ -409,6 +423,7 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
  	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
  		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
  			b = &fBuffers[i];
@@ -3043,7 +3246,25 @@ index a4b83b2..fc0667b 100644
  			request->handle = i + 1;
  			break;
  		}
-@@ -634,7 +637,22 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+@@ -598,9 +613,15 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 			} else if (r.sseq.seq == ~0ull && surface->useCount[0] != 0 && (overDisplayed & 255) == 0) {
+ 				hakios_keep("HakiosMali: surfaces drawn into while the display holds them: %u", overDisplayed);
+ 			}
+-			surface->maliSeq = r.sseq.seq;
++			if (gSurfaceSeqLock != NULL) {
++				IOLockLock(gSurfaceSeqLock);
++				surface->maliSeq = r.sseq.seq;
++				IOLockWakeup(gSurfaceSeqLock, &surface->maliSeq, false);
++				IOLockUnlock(gSurfaceSeqLock);
++			} else {
++				surface->maliSeq = r.sseq.seq;
++			}
+ 			MiniIOSurfaceDrop(surface);
+-			wakeup((caddr_t) &surface->maliSeq);
+ 		} else {
+ 			ret = kIOReturnNotFound;
+ 		}
+@@ -634,7 +655,22 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
  	case kDrmGemClose:
  		b = buffer(r.close.handle);
  		if (b != NULL) {
@@ -3068,7 +3289,7 @@ index a4b83b2..fc0667b 100644
  			ret = kIOReturnNotFound;
  		}
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 873d0d4..f4ebca2 100644
+index 873d0d4..384887d 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 @@ -300,7 +300,11 @@ class IOMobileFramebuffer : public IOService
@@ -3128,21 +3349,64 @@ index 873d0d4..f4ebca2 100644
  	void record(MiniIOSurface * s);
  };
  
-@@ -484,38 +500,144 @@ extern "C" {
+@@ -484,38 +500,233 @@ extern "C" {
  #include "../../bsd/dev/hakios_board.h"
  }
  #define FLIP_OVL0               (hakios_board()->blocks.disp_ovl0)
++#define FLIP_OVL_INTEN          0x004
 +#define FLIP_OVL_INTSTA         0x008
 +#define FLIP_OVL_EN             0x00c
  #define FLIP_OVL_L0_ADDR        0xf40
++#define FLIP_OVL_MT6789_PHYS    0x14006000ULL   /* /soc/disp_ovl0_2l@14006000 on MT6789 */
++#define FLIP_OVL_MT6789_INTID   (32u + 0x120u)  /* GICv3 SPI 0x120 (level-high) from tanzanite fdt.dtb */
  #define FLIP_LK_FB_BASE         (hakios_board()->display.fb_base)      /* the board file's [display] */
  #define FLIP_LK_FB_SIZE         (hakios_board()->display.fb_size)
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 -extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 +extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++extern "C" kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
++    void (*handler)(void *context, uint32_t intid), void *context);
++extern "C" void gic_v3_spi_detach(uint32_t intid);
 +#define HAKIOS_VM_WIMG_WCOMB    0x6u    /* VM_MEM_NOT_CACHEABLE | VM_MEM_COHERENT (arm/memory_types.h) */
  static TUNABLE(uint32_t, gFlipOn, "fb_flip", 0);
  
++static volatile uint32_t * gOvlRegs;
++static volatile uint64_t gOvlVsyncSeq;
++static volatile uint64_t gOvlVsyncTime;
++static volatile uint64_t gOvlVsyncPeriod;
++static bool gOvlIrqActive;
++
++static void
++ovl_vsync_irq_handler(__unused void * context, __unused uint32_t intid)
++{
++	volatile uint32_t * ovl = gOvlRegs;
++
++	if (ovl == NULL) {
++		return;
++	}
++	uint32_t sta = ovl[FLIP_OVL_INTSTA / 4];
++
++	/* Write-0-to-clear all asserted status bits so the level-triggered SPI de-asserts cleanly. */
++	ovl[FLIP_OVL_INTSTA / 4] = ~sta;
++	__builtin_arm_dsb(0xf);
++	if (sta & 0x2u) {
++		uint64_t edge = mach_absolute_time();
++		uint64_t prev = gOvlVsyncTime;
++		uint64_t period = gOvlVsyncPeriod;
++
++		if (prev != 0 && edge > prev && period != 0) {
++			uint64_t dt = edge - prev;
++
++			if (dt >= period * 7 / 8 && dt <= period * 9 / 8) {
++				gOvlVsyncPeriod = (period * 7 + dt) / 8;
++			}
++		}
++		gOvlVsyncTime = edge;
++		gOvlVsyncSeq++;
++		thread_wakeup((event_t) &gOvlVsyncSeq);
++	}
++}
++
 +void
 +IOMobileFramebuffer::vsyncStart(void)
 +{
@@ -3180,6 +3444,38 @@ index 873d0d4..f4ebca2 100644
 +			fLastVsync = ts[hits - 1];
 +			hakios_keep("MiniIOMobileFramebuffer: hw vsync active, period %llu us (OVL_EN=%#x)",
 +			    ns / 1000, fOvl[FLIP_OVL_EN / 4]);
++			/*
++			 * On MT6789 (disp_ovl0_2l@14006000), attach GICv3 SPI 320 for interrupt-driven
++			 * VBLANK wakeups (0% CPU spin, zero timer-coalescing overshoot).
++			 */
++			if (b->blocks.disp_ovl0 == FLIP_OVL_MT6789_PHYS) {
++				gOvlRegs = fOvl;
++				gOvlVsyncPeriod = dt;
++				gOvlVsyncTime = ts[hits - 1];
++				gOvlVsyncSeq = 0;
++				fOvl[FLIP_OVL_INTEN / 4] = 0;
++				fOvl[FLIP_OVL_INTSTA / 4] = 0;
++				__builtin_arm_dsb(0xf);
++				if (gic_v3_spi_attach(FLIP_OVL_MT6789_INTID, false, ovl_vsync_irq_handler, NULL) == KERN_SUCCESS) {
++					uint64_t probeEnd;
++
++					fOvl[FLIP_OVL_INTEN / 4] = 0x2u;
++					__builtin_arm_dsb(0xf);
++					clock_interval_to_deadline(50, kMillisecondScale, &probeEnd);
++					while (gOvlVsyncSeq < 2 && mach_absolute_time() < probeEnd) {
++						IODelay(100);
++					}
++					if (gOvlVsyncSeq >= 2) {
++						gOvlIrqActive = true;
++						hakios_keep("MiniIOMobileFramebuffer: OVL0 GICv3 VBLANK IRQ (%u) active (%llu edges)",
++						    FLIP_OVL_MT6789_INTID, (unsigned long long) gOvlVsyncSeq);
++					} else {
++						fOvl[FLIP_OVL_INTEN / 4] = 0;
++						__builtin_arm_dsb(0xf);
++						gic_v3_spi_detach(FLIP_OVL_MT6789_INTID);
++					}
++				}
++			}
 +		}
 +	}
 +}
@@ -3193,8 +3489,22 @@ index 873d0d4..f4ebca2 100644
 +	if (!fHwVsync || fOvl == NULL) {
 +		return now;
 +	}
-+	nanoseconds_to_absolutetime(1600 * NSEC_PER_USEC, &margin);
-+	nanoseconds_to_absolutetime(1200 * NSEC_PER_USEC, &wake_early);
++	if (gOvlIrqActive) {
++		uint64_t seq = gOvlVsyncSeq;
++
++		clock_interval_to_deadline(25, kMillisecondScale, &deadline);
++		assert_wait_deadline((event_t) &gOvlVsyncSeq, THREAD_UNINT, deadline);
++		if (gOvlVsyncSeq != seq) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		} else {
++			(void) thread_block(THREAD_CONTINUE_NULL);
++		}
++		fVsyncPeriod = gOvlVsyncPeriod;
++		fLastVsync = gOvlVsyncTime;
++		return fLastVsync != 0 ? fLastVsync : mach_absolute_time();
++	}
++	nanoseconds_to_absolutetime(2400 * NSEC_PER_USEC, &margin);
++	nanoseconds_to_absolutetime(1800 * NSEC_PER_USEC, &wake_early);
 +	nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &poll_step);
 +	/*
 +	 * Sleep cleanly (0% CPU) until ~1.2 ms before the next predicted hardware VBLANK edge
@@ -3279,7 +3589,7 @@ index 873d0d4..f4ebca2 100644
  	fFlipVA[0] = fBase;
  	fFlipVA[1] = (uint8_t *) second + offset;
  	fFlipPA[0] = scanned;
-@@ -625,11 +747,28 @@ IOMobileFramebuffer::start(IOService * provider)
+@@ -625,11 +836,28 @@ IOMobileFramebuffer::start(IOService * provider)
  		IOLog("MiniIOMobileFramebuffer: the picture one to one: %u of its %u columns, the panel's rows from %u\n",
  		    fWidth - 2 * fCropX, fWidth, (vinfo.v_height - fHeight) / 2);
  	}
@@ -3308,7 +3618,7 @@ index 873d0d4..f4ebca2 100644
  	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
  	    fPanelWidth, fPanelHeight, fRowBytes);
  
-@@ -748,15 +887,17 @@ IOMobileFramebuffer::defaultSurface(void)
+@@ -748,15 +976,17 @@ IOMobileFramebuffer::defaultSurface(void)
  }
  
  /*
@@ -3330,7 +3640,7 @@ index 873d0d4..f4ebca2 100644
  }
  
  /*
-@@ -783,14 +924,81 @@ struct RowJob {
+@@ -783,14 +1013,81 @@ struct RowJob {
  	bool            filter, unscaled;
  };
  
@@ -3413,7 +3723,7 @@ index 873d0d4..f4ebca2 100644
  
  	for (int32_t y = y0; y < y1; y++) {
  		const uint32_t * from;
-@@ -803,26 +1011,52 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+@@ -803,26 +1100,52 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
  		if (job->unscaled) {
  			/* not scaled at all */
  			memcpy(to + cx0, pixels + (size_t) (sy + y - py0) * stride + (size_t) (sx + cx0 - px0) * 4,
@@ -3477,7 +3787,7 @@ index 873d0d4..f4ebca2 100644
  				}
  				from = blendRow;
  			}
-@@ -843,25 +1077,39 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
+@@ -843,25 +1166,39 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
  				}
  			}
  		}
@@ -3529,7 +3839,7 @@ index 873d0d4..f4ebca2 100644
  void
  IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  {
-@@ -874,8 +1122,8 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+@@ -874,8 +1211,8 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  	IOLockUnlock(fb->fHelperLock);
  	for (;;) {
  		const RowJob * job;
@@ -3540,7 +3850,7 @@ index 873d0d4..f4ebca2 100644
  
  		IOLockLock(fb->fHelperLock);
  		while (fb->fHelperGeneration == done) {
-@@ -883,13 +1131,34 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+@@ -883,13 +1220,34 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  		}
  		done = fb->fHelperGeneration;
  		job = fb->fHelperJob;
@@ -3581,7 +3891,7 @@ index 873d0d4..f4ebca2 100644
  		IOLockLock(fb->fHelperLock);
  		fb->fHelpersBusy--;
  		if (fb->fHelpersBusy == 0) {
-@@ -899,6 +1168,44 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
+@@ -899,6 +1257,44 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  	}
  }
  
@@ -3626,7 +3936,7 @@ index 873d0d4..f4ebca2 100644
  /*
   * Put a rectangle of a 32-bit surface on the screen. `dst` is in display coordinates; the
   * panel may be of another size, and the layer itself may be scaled: both are done in one
-@@ -957,19 +1264,39 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+@@ -957,19 +1353,39 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
  			fBlendRowSize = 0;
  		}
  	}
@@ -3676,7 +3986,7 @@ index 873d0d4..f4ebca2 100644
  	}
  	job.pixels = s->pixels();
  	job.stride = s->info.bytesPerRow;
-@@ -985,18 +1312,30 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+@@ -985,18 +1401,30 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
  	job.cx1 = cx1;
  	job.filter = filter;
  	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && cx1 > cx0;     /* (cut at the sides: fbfit=3) */
@@ -3710,7 +4020,7 @@ index 873d0d4..f4ebca2 100644
  	IOLockLock(fHelperLock);
  	while (fHelpersBusy != 0) {
  		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
-@@ -1213,7 +1552,7 @@ static IOMobileFramebuffer * gLiveFB;
+@@ -1213,7 +1641,7 @@ static IOMobileFramebuffer * gLiveFB;
  bool
  IOMobileFramebuffer::grab(uint8_t * out, uint32_t max, uint32_t * width, uint32_t * height, uint32_t * stride)
  {
@@ -3719,7 +4029,7 @@ index 873d0d4..f4ebca2 100644
  	uint32_t w = fPanelWidth, h = fPanelHeight;
  
  	if (from == NULL || w == 0 || h == 0 || (uint64_t) w * h * 4 > max) {
-@@ -1332,43 +1671,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1332,43 +1760,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	}
  	fStatWaiting += mach_absolute_time() - began;
  	began = ready = mach_absolute_time();
@@ -3796,7 +4106,7 @@ index 873d0d4..f4ebca2 100644
  	report = fSwapsShown < 8;
  	if (report) {
  		IOLog("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
-@@ -1377,7 +1719,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1377,7 +1808,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  	}
  	if (fFlip) {
  		fBase = fFlipVA[fFront ^ 1];    /* (the picture not on the panel) */
@@ -3807,7 +4117,7 @@ index 873d0d4..f4ebca2 100644
  	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
  		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
  		int32_t src[4], dst[4];
-@@ -1426,24 +1771,86 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1426,24 +1860,86 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  			}
  		}
  	}
@@ -3904,7 +4214,7 @@ index 873d0d4..f4ebca2 100644
  	if (recorded != NULL) {
  		record(recorded);
  	}
-@@ -1464,18 +1871,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1464,18 +1960,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  
  	/* every five seconds in which something was drawn: how many frames, and what each cost here */
  	fStatFrames++;
@@ -3927,23 +4237,24 @@ index 873d0d4..f4ebca2 100644
  		/* the first few reports only: the measurement holds interrupts off for a millisecond */
  		static unsigned measured;
  
-@@ -1486,12 +1894,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1486,12 +1983,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  			measured++;
  			hakios_keep("MiniIOMobileFramebuffer: core %d runs at %u MHz", core, mhz);
  		}
 -		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+-		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 +		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us scaling + %llu us blit, after %llu us "
- 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
++		    "waiting for the GPU and, %u of them, %llu us for the next refresh (ovl_irq=%u); %u swaps waited for the frame before, "
  		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
  		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 -		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 -		    fStatHeld, fStatLost, fStatSwapsLate);
 +		    blit / fStatFrames / NSEC_PER_USEC, waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat,
-+		    fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0, fStatHeld, fStatLost, fStatSwapsLate);
++		    fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0, gOvlIrqActive ? 1u : 0u, fStatHeld, fStatLost, fStatSwapsLate);
  		if (recorded != NULL) {
  			/* what this frame looks like, for a run nobody watches: its average colour, and how much of it is not black */
  			uint64_t sum[3] = { 0, 0, 0 };
-@@ -1558,6 +1966,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -1558,6 +2055,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  		}
  		fStatFrames = 0;
  		fStatDrawing = 0;
@@ -3951,7 +4262,7 @@ index 873d0d4..f4ebca2 100644
  		fStatSince = 0;
  	}
  	IOLockUnlock(fLock);
-@@ -1688,11 +2097,29 @@ IOMobileFramebufferUserClient::armVSync(void)
+@@ -1688,11 +2186,29 @@ IOMobileFramebufferUserClient::armVSync(void)
  {
  	uint64_t period, now = mach_absolute_time();
  
@@ -3965,9 +4276,9 @@ index 873d0d4..f4ebca2 100644
 +	 * and period (~60.15 Hz) when active, preventing 60.00 Hz vs 60.15 Hz beat-drift stutters.
 +	 */
 +	if (fOwner != NULL && fOwner->fHwVsync && fOwner->fVsyncPeriod != 0 && fOwner->fLastVsync != 0) {
-+		uint64_t base = fOwner->fLastVsync;
++		uint64_t base = gOvlIrqActive && gOvlVsyncTime != 0 ? gOvlVsyncTime : fOwner->fLastVsync;
 +
-+		period = fOwner->fVsyncPeriod;
++		period = gOvlIrqActive && gOvlVsyncPeriod != 0 ? gOvlVsyncPeriod : fOwner->fVsyncPeriod;
 +		if (base <= now) {
 +			fVSyncTime = base + ((now - base) / period + 1) * period;
 +		} else {
