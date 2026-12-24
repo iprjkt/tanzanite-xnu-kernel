@@ -170,6 +170,8 @@ static uint32_t dma_wr_frame;           /* next frame index in DMA ring [0, DMA_
 
 static LCK_GRP_DECLARE(mtk_audio_lck_grp, "mtk-audio");
 static LCK_MTX_DECLARE(ring_lock, &mtk_audio_lck_grp);
+static LCK_MTX_DECLARE(i2c6_lock, &mtk_audio_lck_grp);
+static bool i2c6_ready;
 static int16_t sw_ring[SW_RING_FRAMES * HAKIOS_AUDIO_CHANNELS];
 static uint32_t sw_rd, sw_wr;           /* monotonic frame counters */
 
@@ -304,8 +306,34 @@ pmic_update(uint32_t reg, uint32_t mask, uint32_t val)
 static uint16_t i2c6_last_st;
 
 static void
-i2c6_init(void)
+i2c6_init_locked(void)
 {
+	if (i2c6_ready) {
+		return;
+	}
+	const struct hakios_board *b = hakios_board();
+	if (b == NULL) {
+		return;
+	}
+	if (!topckgen && b->blocks.topckgen) {
+		topckgen = ml_io_map((vm_offset_t)b->blocks.topckgen, 0x1000);
+	}
+	if (!infra && b->blocks.infracfg_ao) {
+		infra = ml_io_map((vm_offset_t)b->blocks.infracfg_ao, 0x1000);
+	}
+	if (!gpio && b->blocks.gpio) {
+		gpio = ml_io_map((vm_offset_t)b->blocks.gpio, 0x1000);
+	}
+	if (!i2c6 && b->blocks.i2c6) {
+		i2c6 = ml_io_map((vm_offset_t)b->blocks.i2c6, 0x1000);
+	}
+	if (!impc && b->blocks.imp_iic_wrap_c) {
+		impc = ml_io_map((vm_offset_t)b->blocks.imp_iic_wrap_c, 0x1000);
+	}
+	if (!topckgen || !infra || !gpio || !i2c6 || !impc) {
+		return;
+	}
+
 	/* Configure I2C6 pinmux: GPIO142 = SCL6 (mode 1), GPIO143 = SDA6 (mode 1) */
 	gpio_mode(GPIO_I2C6_SCL, 1);
 	gpio_mode(GPIO_I2C6_SDA, 1);
@@ -331,11 +359,28 @@ i2c6_init(void)
 	wr16(i2c6, I2C_HS, 0x0000u);
 	wr16(i2c6, I2C_SCL_MIS_COMP, 0x0000u);
 	__asm__ volatile ("dsb sy" ::: "memory");
+	i2c6_ready = true;
 }
 
-static bool
-i2c6_write_reg(uint8_t addr7, uint8_t reg, uint8_t val)
+static void
+i2c6_init(void)
 {
+	lck_mtx_lock(&i2c6_lock);
+	i2c6_init_locked();
+	lck_mtx_unlock(&i2c6_lock);
+}
+
+bool
+mtk_i2c6_write_reg(uint8_t addr7, uint8_t reg, uint8_t val)
+{
+	bool ok = false;
+
+	lck_mtx_lock(&i2c6_lock);
+	i2c6_init_locked();
+	if (!i2c6_ready) {
+		lck_mtx_unlock(&i2c6_lock);
+		return false;
+	}
 	wr16(i2c6, I2C_INTR_STAT, 0x03ffu);
 	wr16(i2c6, I2C_FIFO_ADDR_CLR, 1u);
 	wr16(i2c6, I2C_INTR_MASK, 0u);
@@ -353,19 +398,30 @@ i2c6_write_reg(uint8_t addr7, uint8_t reg, uint8_t val)
 		uint16_t st = rd16(i2c6, I2C_INTR_STAT);
 		if (st & (I2C_STAT_COMP | I2C_STAT_ERR_MASK)) {
 			wr16(i2c6, I2C_INTR_STAT, 0x03ffu);
-			return (st & I2C_STAT_ERR_MASK) == 0;
+			ok = (st & I2C_STAT_ERR_MASK) == 0;
+			lck_mtx_unlock(&i2c6_lock);
+			return ok;
 		}
 		delay(1);
 	}
 	wr16(i2c6, I2C_SOFTRESET, 1u);
 	delay(20);
 	wr16(i2c6, I2C_SOFTRESET, 0u);
+	lck_mtx_unlock(&i2c6_lock);
 	return false;
 }
 
-static bool
-i2c6_read_reg(uint8_t addr7, uint8_t reg, uint8_t *out)
+bool
+mtk_i2c6_read_reg(uint8_t addr7, uint8_t reg, uint8_t *out)
 {
+	bool ok = false;
+
+	lck_mtx_lock(&i2c6_lock);
+	i2c6_init_locked();
+	if (!i2c6_ready) {
+		lck_mtx_unlock(&i2c6_lock);
+		return false;
+	}
 	wr16(i2c6, I2C_INTR_STAT, 0x03ffu);
 	wr16(i2c6, I2C_FIFO_ADDR_CLR, 1u);
 	wr16(i2c6, I2C_INTR_MASK, 0u);
@@ -385,11 +441,11 @@ i2c6_read_reg(uint8_t addr7, uint8_t reg, uint8_t *out)
 			i2c6_last_st = st;
 			if ((st & I2C_STAT_ERR_MASK) == 0) {
 				*out = *(volatile uint8_t *)(i2c6 + I2C_DATA_PORT);
-				wr16(i2c6, I2C_INTR_STAT, 0x03ffu);
-				return true;
+				ok = true;
 			}
 			wr16(i2c6, I2C_INTR_STAT, 0x03ffu);
-			return false;
+			lck_mtx_unlock(&i2c6_lock);
+			return ok;
 		}
 		delay(1);
 	}
@@ -397,7 +453,20 @@ i2c6_read_reg(uint8_t addr7, uint8_t reg, uint8_t *out)
 	wr16(i2c6, I2C_SOFTRESET, 1u);
 	delay(20);
 	wr16(i2c6, I2C_SOFTRESET, 0u);
+	lck_mtx_unlock(&i2c6_lock);
 	return false;
+}
+
+static bool
+i2c6_write_reg(uint8_t addr7, uint8_t reg, uint8_t val)
+{
+	return mtk_i2c6_write_reg(addr7, reg, val);
+}
+
+static bool
+i2c6_read_reg(uint8_t addr7, uint8_t reg, uint8_t *out)
+{
+	return mtk_i2c6_read_reg(addr7, reg, out);
 }
 
 static void

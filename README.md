@@ -30,6 +30,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 | Audio | MT6789 AFE DL1 (`0x11210000`) + MT6366 PMIC DAC + dual SIPA SmartPA on I2C6 (`0x58` & `0x29`) |
 | Wi-Fi / BT | CONNSYS `connac1x` (`wifi@18000000`, `consys@18002000`, `btif@1100c000`, `soc2_2`, 6 MiB DMA window) |
 | USB Gadget | MediaTek `musb-hdrc` (`usb0@11200000`, `generic-tphy-v2` PHY `0x11f40000`, GICv3 SPI `160`), USB 2.0 HS Composite (CDC-ECM `en1` + CDC-ACM `/dev/ttyACM0`) |
+| Flashlight | SouthChip `SC6601` / `SC6601A` sub-PMIC LED1 torch on I2C5 (`0x11017000`, `imp_iic_wrap_c` bit 1, GPIO140/141) @ `0x61` (`/dev/hakios-torch`) |
 
 ## Repository Layout
 
@@ -41,6 +42,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 ├── kernel/overlay/bsd/dev/mtk_fts.c             # FocalTech FT3519T touch driver (I2C0 + APDMA + EINT9)
 ├── kernel/overlay/bsd/dev/mtk_ufs.c             # UFSHCI HS-G3 kernel block driver (RO system.apfs + RW xnusys data tail)
 ├── kernel/overlay/bsd/dev/mtk_audio.c           # MT6789 AFE DL1 + MT6366 DAC + dual SIPA SmartPA stereo audio driver
+├── kernel/overlay/bsd/dev/mtk_torch.c           # SouthChip SC6601 sub-PMIC hardware flashlight (/dev/hakios-torch) on I2C5 @ 0x61
 ├── kernel/overlay/bsd/dev/mtk_usb.c             # MT6789 MUSB-HDRC USB 2.0 HS Composite Gadget (CDC-ECM en1 + CDC-ACM console)
 ├── userland/com.hakios.dropbear.plist           # LaunchDaemon for Dropbear SSH server in root.apfs
 ├── tools/mk-dropbear.sh                         # Cross-compile Dropbear + dash + toybox for iOS 16.5 arm64
@@ -84,6 +86,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
     - **Live Wallpaper & Changing Wallpapers**: Enabled `com.apple.PosterBoard`, `com.apple.PaperBoard`, and `com.apple.photos.ImageConversionService` LaunchAngels/daemons by default in `userland/build.sh`, hooked `-[NSUserDefaults wk_ignoreLogicalScreenClassForWallpaperBundle]` (including via `_dyld_register_func_for_add_image()` for lazily loaded `WallpaperKit` in `PosterBoard`/`PaperBoard`/poster extensions/`Preferences`), and disabled Metal inside `PosterBoard`/`PaperBoard` when `camtl=1` is unset (preventing `ogl-metal.mm:3308` aborts).
     - **Mali-G57 Valhall `v9` GPU Throttling & Artifact Fix**: Replaced bump-only `next_address` allocation in `mtk_mali.c` (which crossed 4 GiB under wallpaper churn and truncated Valhall `v9` VAs) with a coalescing free-list strictly bounded to `[0x01000000 .. 0xf0000000)`, added instant MMU-fault abort (`MMU_INT_RAWSTAT` `0x2000`) in `wait_job()` and 64-bit `fault_address` reporting, and added buffer refcounting + unlocked wait in `HakiosMali.cpp` `kDrmGemClose` — verified live at **108,476–201,733+ Mali job chains (`0 failed`)** and **0 framebuffer timeouts (`0 gave up`)**.
     - **Lock Screen Long-Press Poster Switcher & Editor**: Enabled Lock Screen long-press poster switcher by default (`poster_switcher=0` opt-out) and fixed the black-screen overlay caused by `SBMainDisplayRootWindowScenePresentationBinder` stacking a non-hosting opaque black `_UIScenePresentationView` (`level 1.0`) over `com.apple.springboard` (`level 0.0`) inside `SBRootSceneWindow` — checking `[view hostContainerView] == NULL` (avoiding UIKit's `_setActivePrioritizedPresenter:` ordering where `[presenter isHosting]` still returns `YES` during `setHostContainerView:nil`). Verified live end-to-end on device: Lock Screen long-press → Poster Switcher → **Customize Wallpaper** → **Lock Screen Editor** → Home Screen.
+  - **Hardware Flashlight (`AVFlashlight`, Control Center & Lock Screen)** ([`kernel/overlay/bsd/dev/mtk_torch.c`](kernel/overlay/bsd/dev/mtk_torch.c), `mtkloader.c`, `soc/mt6789.toml`, `torch-sc6601`, `torch=3`): Native **SouthChip SC6601** sub-PMIC LED1 torch driver on MT6789 **I2C5 (`0x11017000`) @ `0x61`** (`reg 0x80` bit 5 enable, `reg 0x84` `25 mA + reg × 12.5 mA` brightness mapped safely across `25..200 mA`, 180 s thermal safety auto-off, clean shutdown hook in `loader_return.c`) exposing `/dev/hakios-torch` alongside `/product/camera { flash = 1 }` in the Apple DeviceTree. Verified live end-to-end via `torch_test` (`AVFlashlight hasFlashlight YES`, `25%` `69 mA` → `100%` `200 mA` → `off`) with native interactive Flashlight buttons in both **Control Center** and the **Lock Screen** bottom-left shortcut.
 
 ## Usage
 
