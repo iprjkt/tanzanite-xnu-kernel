@@ -944,7 +944,7 @@ index cfc5fe9..53bf133 100644
  	mtk_pwrap_unlock();
  	return ok;
 diff --git a/kernel/overlay/bsd/dev/mtk_connsys.c b/kernel/overlay/bsd/dev/mtk_connsys.c
-index 8aa5ddf..cacd7d0 100644
+index 8aa5ddf..444b37b 100644
 --- a/kernel/overlay/bsd/dev/mtk_connsys.c
 +++ b/kernel/overlay/bsd/dev/mtk_connsys.c
 @@ -60,21 +60,30 @@ extern void hakios_host_keep_add(const char *format, ...) __printflike(1, 2);
@@ -1338,7 +1338,16 @@ index 8aa5ddf..cacd7d0 100644
  		S("A-die", a_die, a_die_said, true, 0),
  		S("LTE coex (table 3)", lte_coex, coex_done, false, 0),
  		S("BT TSSI from Wi-Fi", tssi, wmt_done, false, 0),
-@@ -1450,11 +1546,30 @@ bt_quirks(uint8_t *packet, unsigned length)
+@@ -1308,7 +1404,7 @@ connsys_sw_init(void)
+ static LCK_GRP_DECLARE(bt_lck_grp, "hakios-bt");
+ static LCK_MTX_DECLARE(bt_lock, &bt_lck_grp);
+ #define BT_RING         65536u
+-#define BT_TXQ          8192u
++#define BT_TXQ          32768u
+ static uint8_t bt_ring[BT_RING];
+ static unsigned bt_ring_head, bt_ring_count;    /* the bytes the controller sent, not yet read */
+ static uint8_t bt_txq[BT_TXQ];
+@@ -1450,42 +1546,68 @@ bt_quirks(uint8_t *packet, unsigned length)
  		packet[6] = 0x00;
  		return 7;
  	}
@@ -1369,7 +1378,86 @@ index 8aa5ddf..cacd7d0 100644
  	}
  	return length;
  }
-@@ -2004,7 +2119,9 @@ connsys_stp_full_mode(void)
+ 
++#define BT_INERT(dev)   (minor(dev) >= 2)      /* btwake, btreset, btpoweroff: BlueTool opens them, nothing is behind them */
++
+ static int
+-bt_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++bt_open(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
+ 	char name[32] = "";
++	static unsigned inert_said;
+ 
+ 	proc_selfname(name, sizeof(name));
+ 	lck_mtx_lock(&bt_lock);
+ 	bt_opens++;
+ 	lck_mtx_unlock(&bt_lock);
+-	hakios_host_keep_add("connsys: bt device %u opened by %s (pid %d) with flags %#x, %u open", minor(dev), name, proc_selfpid(), flags, bt_opens);
++	if (!BT_INERT(dev) || inert_said++ < 8) {
++		hakios_host_keep_add("connsys: bt device %u opened by %s (pid %d) with flags %#x, %u open", minor(dev), name, proc_selfpid(), flags, bt_opens);
++	}
+ 	return 0;
+ }
+ 
+ static int
+-bt_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++bt_close(dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
++	static unsigned inert_said;
++
+ 	lck_mtx_lock(&bt_lock);
+ 	if (bt_opens > 0) {
+ 		bt_opens--;
+ 	}
+ 	lck_mtx_unlock(&bt_lock);
+-	hakios_host_keep_add("connsys: bt device %u closed (pid %d), %u open", minor(dev), proc_selfpid(), bt_opens);
++	if (!BT_INERT(dev) || inert_said++ < 8) {
++		hakios_host_keep_add("connsys: bt device %u closed (pid %d), %u open", minor(dev), proc_selfpid(), bt_opens);
++	}
+ 	return 0;
+ }
+ 
+-#define BT_INERT(dev)   (minor(dev) >= 2)      /* btwake, btreset, btpoweroff: BlueTool opens them, nothing is behind them */
+-
+ static int
+ bt_read(dev_t dev, struct uio *uio, int ioflag)
+ {
+@@ -1846,6 +1968,7 @@ bt_bridge(void)
+ 	bt_ctl_register();
+ 	mtk_btsk_init();
+ 	connsys_stp_task = 0;
++	uint32_t bt_last_active_ms = 0;
+ 	for (;;) {
+ 		int length;
+ 
+@@ -1874,8 +1997,17 @@ bt_bridge(void)
+ 				bt_vsc_sub = packet[4];
+ 			}
+ 			bt_dump("out", packet, n, &bt_said_packets_out);
+-			connsys_btif_wake();
++			/*
++			 * Only pulse BTIF_WAK (with its 20 ms settle delay) when CONNSYS may have gone idle.
++			 * During continuous A2DP ACL streaming (~45+ pkts/s), pulsing + sleeping 20 ms on every
++			 * packet throttles TX below 50 pkt/s and starves the Bluetooth audio stream.
++			 */
++			uint32_t now_ms = connsys_ms();
++			if (bt_last_active_ms == 0 || (uint32_t)(now_ms - bt_last_active_ms) >= 500u) {
++				connsys_btif_wake();
++			}
+ 			connsys_stp_send(packet, n);
++			bt_last_active_ms = connsys_ms();
+ 		}
+ 		{
+ 			/* bytes written but not a whole H4 packet for 2 s: said once, the first 24 of them (a packet this driver cannot frame) */
+@@ -1903,6 +2035,7 @@ bt_bridge(void)
+ 		heard[0] = 0;
+ 		length = connsys_stp_receive(bt_frame, sizeof(bt_frame), heard, sizeof(heard), 2);
+ 		if (length > 0) {
++			bt_last_active_ms = connsys_ms();
+ 			length = (int)bt_quirks(bt_frame, (unsigned)length);
+ 			bt_dump("in ", bt_frame, (unsigned)length, &bt_said_packets_in);
+ 			lck_mtx_lock(&bt_lock);
+@@ -2004,7 +2137,9 @@ connsys_stp_full_mode(void)
  	static const uint8_t emi_read[] = {
  		0x01, 0x08, 0x10, 0x00, 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
  	};
@@ -1380,7 +1468,7 @@ index 8aa5ddf..cacd7d0 100644
  
  	connsys_chip_id_done = false;
  	if (!connsys_wmt("WMT read 0x80000008", chip_id, sizeof(chip_id), chip_id_read, sizeof(chip_id_read))) {
-@@ -2013,7 +2130,7 @@ connsys_stp_full_mode(void)
+@@ -2013,7 +2148,7 @@ connsys_stp_full_mode(void)
  	connsys_chip_id_done = true;
  	delay_for_interval(10, NSEC_PER_MSEC);
  	if (connsys_step >= 9) {
@@ -1389,7 +1477,7 @@ index 8aa5ddf..cacd7d0 100644
  		delay_for_interval(10, NSEC_PER_MSEC);
  	}
  	/*
-@@ -2023,9 +2140,28 @@ connsys_stp_full_mode(void)
+@@ -2023,9 +2158,28 @@ connsys_stp_full_mode(void)
  
  	/* (boot-arg connsys_lpbk=N, WMT loopbacks before the patch, was here until run 431: by PIO 0 of 20 came back
  	 * whole, run 392; by AP DMA 20 of 20, runs 398 and 425) */
@@ -1419,7 +1507,7 @@ index 8aa5ddf..cacd7d0 100644
  	connsys_doing = 8;
  	if (!connsys_wmt("STP defaults", query, sizeof(query), query_default, sizeof(query_default)) ||
  	    !connsys_wmt("STP set", set, sizeof(set), set_done, sizeof(set_done))) {
-@@ -2066,8 +2202,8 @@ connsys_emi_clear(void)
+@@ -2066,8 +2220,8 @@ connsys_emi_clear(void)
  			hakios_host_keep_add("connsys: step 5 [%u ms]: EMI+%#x could not be mapped to clear it", connsys_ms(), at);
  			return;
  		}
@@ -1430,7 +1518,7 @@ index 8aa5ddf..cacd7d0 100644
  				dirty += words[i] != 0;
  			}
  		}
-@@ -2077,8 +2213,8 @@ connsys_emi_clear(void)
+@@ -2077,8 +2231,8 @@ connsys_emi_clear(void)
  		__asm__ volatile ("dsb sy" ::: "memory");
  		ml_io_unmap(window, chunk);
  	}
@@ -1441,7 +1529,7 @@ index 8aa5ddf..cacd7d0 100644
  }
  
  /*
-@@ -2099,35 +2235,42 @@ connsys_log_ring(void)
+@@ -2099,35 +2253,42 @@ connsys_log_ring(void)
  		0x40 + 16 * 1024 + 64 + 64 * 1024 + 64, 64 * 1024,      /* BT: 0x140c0 */
  		0x40 + 16 * 1024 + 64 + 2 * (64 * 1024 + 64), 32 * 1024, /* GPS: 0x24100 */
  	};
@@ -1495,7 +1583,7 @@ index 8aa5ddf..cacd7d0 100644
  	vm_offset_t emi, infra = ml_io_map((vm_offset_t)hakios_board()->blocks.infracfg_ao, 0x1000), rgu = ml_io_map((vm_offset_t)hakios_board()->blocks.toprgu, 0x1000);
  	vm_offset_t mcu = ml_io_map(MCU_PHYS, 0x1000), hif = ml_io_map((vm_offset_t)hakios_board()->blocks.conn_hif_on, 0x1000);
  	uint32_t version = 0, copied = 0;
-@@ -2151,13 +2294,13 @@ connsys_firmware_thread(__unused void *parameter, __unused wait_result_t result)
+@@ -2151,13 +2312,13 @@ connsys_firmware_thread(__unused void *parameter, __unused wait_result_t result)
  	}
  	connsys_log_ring();
  	/* (each file's own window: 4 MB at once was more than the kernel's I/O map had, run 308) */
@@ -1511,7 +1599,7 @@ index 8aa5ddf..cacd7d0 100644
  			continue;
  		}
  		file = connsys_file(files[i], &size);
-@@ -2175,89 +2318,133 @@ connsys_firmware_thread(__unused void *parameter, __unused wait_result_t result)
+@@ -2175,89 +2336,133 @@ connsys_firmware_thread(__unused void *parameter, __unused wait_result_t result)
  			thread_terminate(current_thread());
  			return;
  		}
@@ -1587,7 +1675,12 @@ index 8aa5ddf..cacd7d0 100644
 +		/* MT6789 consys_set_pdma_axi_rready_force_high (conn_wbg = 0x18004000) */
 +		{
 +			vm_offset_t pdma = ml_io_map_unmappable((vm_offset_t)hakios_board()->blocks.conn_wbg, 0x4000, 0x7);
-+
+ 
+-		(void)PE_parse_boot_argn("connsys_afe", &afe, sizeof(afe));
+-		if (afe != 0) {
+-			vm_offset_t wbg = ml_io_map((vm_offset_t)hakios_board()->blocks.conn_wbg, 0x1000);
+-			connsys_wbg = wbg;
+-			uint32_t before = rd(wbg, 0x34);
 +			if (pdma != 0) {
 +				*(volatile uint32_t *)(pdma + 0x154) = rd(pdma, 0x154) | 2u;
 +				__asm__ volatile ("dsb sy" ::: "memory");
@@ -1621,20 +1714,15 @@ index 8aa5ddf..cacd7d0 100644
 +		{
 +			uint32_t afe = 1;
  
--		(void)PE_parse_boot_argn("connsys_afe", &afe, sizeof(afe));
--		if (afe != 0) {
--			vm_offset_t wbg = ml_io_map((vm_offset_t)hakios_board()->blocks.conn_wbg, 0x1000);
--			connsys_wbg = wbg;
--			uint32_t before = rd(wbg, 0x34);
+-			*(volatile uint32_t *)(wbg + 0x34) = (before & 0xffe7ffffu) | 0x80000u;
+-			__asm__ volatile ("dsb sy" ::: "memory");
+-			hakios_host_keep_add("connsys: step 5 [%u ms]: WBG PLL_03 (0x180b3034) %#x -> %#x", connsys_ms(), before, rd(wbg, 0x34));
 +			(void)PE_parse_boot_argn("connsys_afe", &afe, sizeof(afe));
 +			if (afe != 0) {
 +				vm_offset_t wbg = ml_io_map((vm_offset_t)hakios_board()->blocks.conn_wbg, 0x1000);
 +				connsys_wbg = wbg;
 +				uint32_t before = rd(wbg, 0x34);
- 
--			*(volatile uint32_t *)(wbg + 0x34) = (before & 0xffe7ffffu) | 0x80000u;
--			__asm__ volatile ("dsb sy" ::: "memory");
--			hakios_host_keep_add("connsys: step 5 [%u ms]: WBG PLL_03 (0x180b3034) %#x -> %#x", connsys_ms(), before, rd(wbg, 0x34));
++
 +				*(volatile uint32_t *)(wbg + 0x34) = (before & 0xffe7ffffu) | 0x80000u;
 +				__asm__ volatile ("dsb sy" ::: "memory");
 +				hakios_host_keep_add("connsys: step 5 [%u ms]: WBG PLL_03 (0x180b3034) %#x -> %#x", connsys_ms(), before, rd(wbg, 0x34));
@@ -1707,7 +1795,7 @@ index 8aa5ddf..cacd7d0 100644
  	for (unsigned n = 0; n < 50 && version != 0x1D1E; n++) {
  		delay_for_interval(20, NSEC_PER_MSEC);
  		version = rd(mcu, 0x600);
-@@ -2301,7 +2488,8 @@ mtk_connsys_init(void)
+@@ -2301,7 +2506,8 @@ mtk_connsys_init(void)
  	ctrl = rd(spm, SPM_TOP1_PWR_CTRL);
  	status = rd(spm, SPM_PWR_STATUS);
  	status2 = rd(spm, SPM_PWR_STATUS_2ND);
@@ -6506,6 +6594,20 @@ index 44dcef6..5f1cd7a 100644
      bl      loader_fault
  3:  wfe
      b       3b
+diff --git a/system/select-system.py b/system/select-system.py
+index d8b865c..7670a7e 100755
+--- a/system/select-system.py
++++ b/system/select-system.py
+@@ -91,7 +91,8 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
+ # audio goes through, with its tunings (signal processing chains) for this model and for any, and the
+ # system's own sounds. Not the neural networks among the tunings, nor the sounds of the watch.
+ AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/D22/', 'Library/Audio/Tunings/Generic/',
+-         'System/Library/Audio/UISounds/')
++         'System/Library/Audio/UISounds/',
++         'System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/')
+ SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
+ KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+ 
 diff --git a/tests/audio_device_test.c b/tests/audio_device_test.c
 index e091e53..0c7d9dd 100644
 --- a/tests/audio_device_test.c
@@ -6676,7 +6778,7 @@ index bc1c05b..51bac7e 100644
 +          goto err_free_kmod_dev;
 +    }
 diff --git a/userland/build.sh b/userland/build.sh
-index 2785c1d..2ebc236 100755
+index 2785c1d..43ce454 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
 @@ -112,9 +112,11 @@ IOS_JOBS=${JOBS-"
@@ -6745,6 +6847,24 @@ index 2785c1d..2ebc236 100755
  # the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and so not in
  # the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1; the first phone's radio,
  # connsys_step=17, without the Qualcomm phone's firmware beside it)
+@@ -507,6 +532,8 @@ for f in extensions.plist extensions.plist.sig; do
+ 	[ -f $SYSFILES/rootfs/System/Library/xpc/$f ] && cp $SYSFILES/rootfs/System/Library/xpc/$f root/xpc/
+ done
+ [ -d root/lib/HakiosAudio.driver ] && ln -s /hakios/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
++[ -d "$SYSFILES/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ] && \
++	cp -a "$SYSFILES/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" root/hal/
+ # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
+ # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/hakios_image.c)
+ python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs hakios=root | tail -1
+@@ -679,6 +706,8 @@ if [ -f $SYSFILES/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
+ 	# our audio device, where the audio server looks for such plug-ins (and for no others: Apple's are left out)
+ 	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
+ 	ln -s /hakios/lib/HakiosAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver
++	[ -d "$SYSFILES/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ] && \
++		cp -a "$SYSFILES/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" sysroot/System/Library/Audio/Plug-Ins/HAL/
+ 	# the OS cryptex: on a device a separate volume grafted at /System/Cryptexes/OS. It holds the dyld
+ 	# shared cache (dyld looks there first) and a few libraries and resources outside the cache.
+ 	mkdir -p sysroot/System/Cryptexes
 diff --git a/userland/src/eagl.c b/userland/src/eagl.c
 index 6fc484d..117891f 100644
 --- a/userland/src/eagl.c
@@ -6798,6 +6918,24 @@ index 6fc484d..117891f 100644
  	if ((image->invert || alpha_first) && (flipped = calloc(row, (size_t)image->height)) != NULL) {
  		for (GLsizei y = 0; y < image->height; y++) {
  			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
+diff --git a/userland/src/init.c b/userland/src/init.c
+index 645b859..c3721e7 100644
+--- a/userland/src/init.c
++++ b/userland/src/init.c
+@@ -1395,6 +1395,13 @@ main(int argc, char **argv, char **envp)
+ 
+ 		if (dev != NULL) {
+ 			flash_root(dev);
++		} else {
++			struct stat hal_st;
++
++			if (stat(in_image("/hal"), &hal_st) == 0) {
++				check(bind_dir(in_image("/hal"), "/System/Library/Audio/Plug-Ins/HAL"),
++				    "our HAL plug-ins (HakiosAudio + BTAudioHALPlugin) on /System/Library/Audio/Plug-Ins/HAL");
++			}
+ 		}
+ 	}
+ 
 diff --git a/userland/src/inject.c b/userland/src/inject.c
 index 3c667b7..0178a5d 100644
 --- a/userland/src/inject.c
