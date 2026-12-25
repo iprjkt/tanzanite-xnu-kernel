@@ -15,6 +15,7 @@ cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_ufs.c" "$ROOT/kernel/overlay/bsd/dev
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_audio.c" "$ROOT/kernel/overlay/bsd/dev/mtk_audio.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_torch.c" "$ROOT/kernel/overlay/bsd/dev/mtk_torch.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_haptic.c" "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c"
+cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c" "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c" "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c"
 [ -f "$UPSTREAM/userland/com.hakios.dropbear.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.dropbear.plist" "$ROOT/userland/com.hakios.dropbear.plist"
 [ -f "$UPSTREAM/tools/mk-dropbear.sh" ] && cp -f "$UPSTREAM/tools/mk-dropbear.sh" "$ROOT/tools/mk-dropbear.sh"

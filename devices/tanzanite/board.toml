@@ -15,7 +15,8 @@ soc = "mt6789"
 #   usb-musb:      MT6789 MUSB-HDRC USB 2.0 HS composite gadget on 0x11200000 / PHY 0x11f40000 (mtk_usb=1)
 #   torch-sc6601:  SouthChip SC6601 sub-PMIC LED flashlight on I2C5 @ 0x61 (torch=3)
 #   haptic-mt6358: MT6366/MT6358 PMIC LDO_VIBR vibration/haptic motor over pwrap (haptic=5)
-features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57", "ufs-ufshci", "connsys-mt6631", "audio-mt6789", "usb-musb", "torch-sc6601", "haptic-mt6358"]
+#   backlight-mtk-dsi: MT6789 DSI0 VM_CMD AMOLED brightness adjust on 0x14013000 (backlight=1)
+features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57", "ufs-ufshci", "connsys-mt6631", "audio-mt6789", "usb-musb", "torch-sc6601", "haptic-mt6358", "backlight-mtk-dsi"]
 
 [loader]
 kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
@@ -65,4 +66,4 @@ design_uah = 5350000                # POWER_SUPPLY_CHARGE_FULL_DESIGN (o7_5500ma
 android_device = "tanzanite"
 cpus = 4
 seconds = 120
-bootargs = ["touchscreen=2", "buttons=2", "mtkbatt=1", "mali=1", "metal=1", "mtk_cpufreq=2", "mali_mhz=1000", "mtk_audio=1", "ufs_write=1", "var_store=1", "mtk_usb=1", "torch=3", "haptic=5"]
+bootargs = ["touchscreen=2", "buttons=2", "mtkbatt=1", "mali=1", "metal=1", "mtk_cpufreq=2", "mali_mhz=1000", "mtk_audio=1", "ufs_write=1", "var_store=1", "mtk_usb=1", "torch=3", "haptic=5", "backlight=1"]

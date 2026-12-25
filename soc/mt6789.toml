@@ -47,6 +47,7 @@ mmsys = 0x14000000                  # /soc/dispsys_config@14000000
 disp_mutex0 = 0x14001000            # /soc/disp_mutex@14001000
 smi_common = 0x14002000             # /soc/smi_disp_comm@14002000
 disp_ovl0 = 0x14006000              # /soc/disp_ovl0_2l@14006000 (verified live: LK active layer L0_ADDR=0xfe0d0000, L0_PITCH=0x1100, L0_CON=0x21ff)
+disp_dsi0 = 0x14013000              # /soc/dsi@14013000 (mediatek,mt6789-dsi -> o7_38_0c_0a_dsc_vdo 1080x2400 AMOLED)
 conn = 0x18000000                   # /soc/wifi@18000000 (size 0x100000, connac1x)
 conn_mcu = 0x18002000               # /soc/consys@18002000 reg 0
 conn_hif_on = 0x18007000            # /soc/consys@18002000 reg 4

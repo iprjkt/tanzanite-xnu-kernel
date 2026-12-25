@@ -32,6 +32,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 | USB Gadget | MediaTek `musb-hdrc` (`usb0@11200000`, `generic-tphy-v2` PHY `0x11f40000`, GICv3 SPI `160`), USB 2.0 HS Composite (CDC-ECM `en1` + CDC-ACM `/dev/ttyACM0`) |
 | Flashlight | SouthChip `SC6601` / `SC6601A` sub-PMIC LED1 torch on I2C5 (`0x11017000`, `imp_iic_wrap_c` bit 1, GPIO140/141) @ `0x61` (`/dev/hakios-torch`) |
 | Vibration / Haptics | MT6366/MT6358 PMIC `LDO_VIBR` (`0x1d08`/`0x1e44`, `3.0 V` `regulator-vibrator`) over `pwrap@10026000` (`/dev/hakios-haptic`) |
+| Display Backlight | MT6789 MIPI `DSI0` (`0x14013000`) Video-Mode Command Engine (`DSI_VM_CMD_CON`/`DATA0`) sending DCS `0x51`/`0x53` (`0..4095`, normal + HBM) to `o7_38_0c_0a_dsc_vdo` AMOLED (`AppleARMBacklight` + `/dev/hakios-backlight`) |
 
 ## Repository Layout
 
@@ -45,6 +46,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 ├── kernel/overlay/bsd/dev/mtk_audio.c           # MT6789 AFE DL1 + MT6366 DAC + dual SIPA SmartPA stereo audio driver
 ├── kernel/overlay/bsd/dev/mtk_torch.c           # SouthChip SC6601 sub-PMIC hardware flashlight (/dev/hakios-torch) on I2C5 @ 0x61
 ├── kernel/overlay/bsd/dev/mtk_haptic.c          # MT6366/MT6358 PMIC LDO_VIBR hardware vibration/haptic motor (/dev/hakios-haptic)
+├── kernel/overlay/bsd/dev/mtk_backlight.c       # MT6789 DSI0 VM_CMD AMOLED backlight driver (AppleARMBacklight + /dev/hakios-backlight)
 ├── kernel/overlay/bsd/dev/mtk_usb.c             # MT6789 MUSB-HDRC USB 2.0 HS Composite Gadget (CDC-ECM en1 + CDC-ACM console)
 ├── userland/com.hakios.dropbear.plist           # LaunchDaemon for Dropbear SSH server in root.apfs
 ├── tools/mk-dropbear.sh                         # Cross-compile Dropbear + dash + toybox for iOS 16.5 arm64
@@ -96,6 +98,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
     - **Interrupt-Driven `disp_ovl0_2l` Hardware VBLANK (`OVL_IRQ` `320`)** (`MiniIOMobileFramebuffer.cpp`): Attached MT6789 `disp_ovl0_2l@14006000` GICv3 SPI `0x120` (`INTID 320`, `OVL_INTEN` bit 1 `FRAME_COMPLETE_INT`) for 0% CPU-spin VBLANK presentation (`ovl_irq=1`) and hardware-locked `armVSync()` phase tracking.
     - **Live Verified Benchmarks**: Control Center pull-down/close improved from `42%` within 18 ms (median `34 ms`, p95 `50 ms`, `7.5 ms` GPU wait) to **`73–83%` within 18 ms (median `17 ms`, p95 `34 ms`, `3.4 ms` GPU wait)**; Home Screen swipes hit **`92.5–95.3%` within 18 ms (`0.4–0.9 ms` GPU wait, `0 swaps waited`)**, visually verified spotless via `fbgrab` with zero artifacts and zero tearing.
   - **Hardware Vibration & CoreHaptics (`MT6366/MT6358 LDO_VIBR`)** ([`kernel/overlay/bsd/dev/mtk_haptic.c`](kernel/overlay/bsd/dev/mtk_haptic.c), `hakios_audio.c`, `loader_return.c`, `haptic-mt6358`, `haptic=5`): Native PMIC `LDO_VIBR` (`MT6358_LDO_VIBR_CON0 = 0x1d08` bit 0, `MT6358_VIBR_ANA_CON0 = 0x1e44` bits `[11:8]` VOSEL up to stock FDT `3.0 V` `regulator-vibrator`) motor driver over `pwrap@10026000` exposing `/dev/hakios-haptic` for `mediaserverd`'s `audio_plugin.c` Actuator stream (CoreHaptics & UIKit tactile feedback). Uses a non-blocking PCM envelope follower + dedicated PMIC worker thread with 24 ms `3.0 V` ERM spin-up overdrive, 35 ms minimum crisp tap hold, 10 s continuous safety cap, and shutdown hook in `loader_return.c`. Verified live end-to-end on device (`sound_test haptic 0.8` + UIKit system haptics physically felt cleanly).
+  - **Hardware AMOLED Brightness Control (`MT6789 DSI0 VM_CMD` + Native `AppleARMBacklight`)** ([`kernel/overlay/bsd/dev/mtk_backlight.c`](kernel/overlay/bsd/dev/mtk_backlight.c), `MiniIOMobileFramebuffer.cpp`, `soc/mt6789.toml`, `backlight-mtk-dsi`, `backlight=1`): Drives `tanzanite`'s `o7_38_0c_0a_dsc_vdo` 1080×2400 DSC video-mode AMOLED panel via MT6789 `DSI0@14013000`'s hardware Video-Mode Command Engine (`DSI_VM_CMD_CON = 0x200`, `DSI_VM_CMD_DATA0 = 0x208`, `DSI_START` bit 16, `DSI_INTSTA` bit 5), transmitting MIPI DCS `WRDISBV` (`0x51`) and `WRCTRLD` (`0x53`, `0x28` normal / `0xe8` HBM across `0..4095`, safe visible floor `24`) cleanly during VFP blanking in 1–5 ms with zero flicker or distortion. Registers a native `AppleARMBacklight` IOKit service (`backlight-control = true`, `ignore-IOMFB = true`, `IODisplayParameters`) so iOS 16.5 `CoreBrightness` (`backboardd`), Control Center slider, Settings → Display & Brightness, auto-dim/wake, and `BKSDisplayBrightnessGetCurrent()` work natively without modifying `root.apfs`, alongside `sysctl kern.hakios.brightness` and `/dev/hakios-backlight`. Verified live across 0%, 50%, and 100% HBM with zero glitch.
 
 ## Usage
 
