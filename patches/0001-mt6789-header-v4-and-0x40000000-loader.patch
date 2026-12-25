@@ -127,7 +127,7 @@ index b08ae74..c159b95 100644
  
  | Argument | What the source says |
 diff --git a/kernel/overlay/bsd/dev/hakios_apple80211.c b/kernel/overlay/bsd/dev/hakios_apple80211.c
-index 890d534..0f2c8c0 100644
+index 890d534..8f6dcd0 100644
 --- a/kernel/overlay/bsd/dev/hakios_apple80211.c
 +++ b/kernel/overlay/bsd/dev/hakios_apple80211.c
 @@ -257,6 +257,28 @@ bss_elements_length(const struct hakios_sta_bss *bss)
@@ -181,11 +181,11 @@ index 890d534..0f2c8c0 100644
 +		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 +		break;
 +	}
-+	case 14: {                              /* PHY mode: 11n (0x10) when HT, else 11a (0x01) / 11g (0x04) */
++	case 14: {                              /* PHY mode: supported (11a/b/g/n = 0x17) + active (11n 0x10 / 11a 0x01 / 11g 0x04) */
++		uint32_t active = bss_has_ht(&state->bss) ? 0x10u : (state->bss.frequency >= 5000 ? 0x01u : 0x04u);
 +		struct {
-+			uint32_t version, phy_mode;
-+		} answer = { .version = 1,
-+			     .phy_mode = bss_has_ht(&state->bss) ? 0x10u : (state->bss.frequency >= 5000 ? 0x01u : 0x04u) };
++			uint32_t version, phy_mode, active_phy_mode;
++		} answer = { .version = 1, .phy_mode = 0x17u, .active_phy_mode = active };
 +
 +		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 +		break;
@@ -6926,7 +6926,7 @@ index 3c667b7..0178a5d 100644
  		/*
  		 * Any other app we are injected into (Preferences for the Apple ID 2FA sheet, the App Store):
 diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
-index ed0d12f..8d19b0a 100644
+index ed0d12f..a22121a 100644
 --- a/userland/src/inject_sb.c
 +++ b/userland/src/inject_sb.c
 @@ -38,6 +38,7 @@
@@ -6937,7 +6937,7 @@ index ed0d12f..8d19b0a 100644
  #include <notify.h>
  #include <pthread.h>
  #include <objc/message.h>
-@@ -229,6 +230,134 @@ snapshot_output_format(__unused id self, __unused SEL selector, __unused id snap
+@@ -229,6 +230,307 @@ snapshot_output_format(__unused id self, __unused SEL selector, __unused id snap
  	return getenv("HAKIOS_SNAPSHOT_JPEG") != NULL ? SNAPSHOT_FORMAT_JPEG : SNAPSHOT_FORMAT_PNG;
  }
  
@@ -7069,10 +7069,183 @@ index ed0d12f..8d19b0a 100644
 +	say("hakios: audio: volume sync active (init Audio/Video=%.3f)\n", init_vol);
 +}
 +
++/* ---- Wi-Fi status bar indicator sync (fixes 0-bar / stale icon before respring) ---------------- */
++
++static void *(*sc_store_create)(CFAllocatorRef, CFStringRef, void *, void *);
++static CFPropertyListRef (*sc_store_copy)(void *, CFStringRef);
++static void *wifi_sc_store;
++static int wifi_last_bars = -1;
++static int wifi_last_assoc = -1;
++
++static bool
++wifi_read_sc_state(bool *joined_out, bool *powered_out, int *rssi_out)
++{
++	bool joined = false, powered = false;
++	int rssi = 0;
++
++	if (wifi_sc_store == NULL) {
++		void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
++		if (sc != NULL) {
++			sc_store_create = (void *(*)(CFAllocatorRef, CFStringRef, void *, void *))dlsym(sc, "SCDynamicStoreCreate");
++			sc_store_copy = (CFPropertyListRef (*)(void *, CFStringRef))dlsym(sc, "SCDynamicStoreCopyValue");
++			if (sc_store_create != NULL && sc_store_copy != NULL) {
++				wifi_sc_store = sc_store_create(kCFAllocatorDefault, CFSTR("hakios-sb-wifi"), NULL, NULL);
++			}
++		}
++	}
++	if (wifi_sc_store == NULL || sc_store_copy == NULL) {
++		return false;
++	}
++
++	CFDictionaryRef link = (CFDictionaryRef)sc_store_copy(wifi_sc_store, CFSTR("State:/Network/Interface/en0/Link"));
++	bool link_active = false;
++	if (link != NULL && CFGetTypeID(link) == CFDictionaryGetTypeID()) {
++		CFTypeRef act = CFDictionaryGetValue(link, CFSTR("Active"));
++		if (act != NULL && CFGetTypeID(act) == CFBooleanGetTypeID()) {
++			link_active = CFBooleanGetValue((CFBooleanRef)act);
++		}
++	}
++	if (link != NULL) {
++		CFRelease(link);
++	}
++
++	CFDictionaryRef ap = (CFDictionaryRef)sc_store_copy(wifi_sc_store, CFSTR("State:/Network/Interface/en0/AirPort"));
++	if (ap != NULL && CFGetTypeID(ap) == CFDictionaryGetTypeID()) {
++		CFTypeRef st = CFDictionaryGetValue(ap, CFSTR("STATE"));
++		int state_val = 0;
++		if (st != NULL && CFGetTypeID(st) == CFNumberGetTypeID()) {
++			CFNumberGetValue((CFNumberRef)st, kCFNumberIntType, &state_val);
++		}
++		CFTypeRef pwr = CFDictionaryGetValue(ap, CFSTR("POWER"));
++		if (pwr != NULL && CFGetTypeID(pwr) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)pwr) > 0) {
++			CFTypeRef p0 = CFArrayGetValueAtIndex((CFArrayRef)pwr, 0);
++			int pv = 0;
++			if (p0 != NULL && CFGetTypeID(p0) == CFNumberGetTypeID() &&
++			    CFNumberGetValue((CFNumberRef)p0, kCFNumberIntType, &pv)) {
++				powered = (pv != 0);
++			}
++		}
++		CFTypeRef rdict = CFDictionaryGetValue(ap, CFSTR("RSSI"));
++		if (rdict != NULL && CFGetTypeID(rdict) == CFDictionaryGetTypeID()) {
++			CFTypeRef agr = CFDictionaryGetValue((CFDictionaryRef)rdict, CFSTR("RSSI_CTL_AGR"));
++			if (agr != NULL && CFGetTypeID(agr) == CFNumberGetTypeID()) {
++				CFNumberGetValue((CFNumberRef)agr, kCFNumberIntType, &rssi);
++			}
++		}
++		joined = (state_val == 4 && link_active);
++	}
++	if (ap != NULL) {
++		CFRelease(ap);
++	}
++
++	*joined_out = joined;
++	*powered_out = powered;
++	*rssi_out = rssi;
++	return true;
++}
++
++static void
++wifi_refresh_indicator(void)
++{
++	Class cls = objc_getClass("SBWiFiManager");
++	id mgr = cls ? ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("sharedInstance")) : NULL;
++	bool sc_joined = false, sc_powered = false;
++	int raw_rssi = 0;
++
++	if (mgr == NULL || !wifi_read_sc_state(&sc_joined, &sc_powered, &raw_rssi)) {
++		return;
++	}
++
++	BOOL sb_enabled = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("wiFiEnabled"));
++	BOOL sb_assoc = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("isAssociated"));
++
++	if (sc_powered && !sb_enabled) {
++		((void (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("_updateWiFiDevice"));
++		((void (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("_updateWiFiState"));
++		sb_assoc = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("isAssociated"));
++	} else if (sc_joined != (sb_assoc ? true : false)) {
++		((void (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("_updateWiFiState"));
++		sb_assoc = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("isAssociated"));
++	}
++
++	if (sc_joined && sb_assoc) {
++		/* Refresh native signal strength first (triggers wifid -> kernel APPLE80211_IOC_RSSI) */
++		((void (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("_updateSignalStrength"));
++		int bars = ((int (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("signalStrengthBars"));
++
++		/* Re-read AirPort RSSI after _updateSignalStrength in case wifid updated it */
++		(void)wifi_read_sc_state(&sc_joined, &sc_powered, &raw_rssi);
++		if (raw_rssi < 0 && raw_rssi >= -110) {
++			float scaled = raw_rssi >= -55 ? 1.00f :
++			               raw_rssi >= -68 ? 0.65f :
++			               raw_rssi >= -82 ? 0.30f : 0.10f;
++			int want = scaled > 0.667f ? 3 : (scaled > 0.333f ? 2 : 1);
++
++			if (bars == 0 || bars != want) {
++				((void (*)(id, SEL, int, float))objc_msgSend)(mgr,
++				    sel_registerName("_updateSignalStrengthFromRawRSSI:andScaledRSSI:"),
++				    raw_rssi, scaled);
++				bars = want;
++			}
++		}
++		if (bars != wifi_last_bars || wifi_last_assoc != 1) {
++			wifi_last_bars = bars;
++			wifi_last_assoc = 1;
++			say("hakios: wifi: status bar synced (joined=1 rssi=%d dBm bars=%d/3)\n", raw_rssi, bars);
++		}
++	} else if (!sc_joined && wifi_last_assoc != 0) {
++		wifi_last_bars = 0;
++		wifi_last_assoc = 0;
++		say("hakios: wifi: status bar synced (joined=0)\n");
++	}
++}
++
++static void
++wifi_indicator_sync_start(void)
++{
++	Class nc_cls = objc_getClass("NSNotificationCenter");
++	id nc = nc_cls ? ((id (*)(Class, SEL))objc_msgSend)(nc_cls, sel_registerName("defaultCenter")) : NULL;
++	static const char *const names[] = {
++		"SBWifiManagerLinkDidChangeNotification",
++		"SBWifiManagerPrimaryInterfaceMayHaveChangedNotification",
++		"SBWifiManagerPowerStateDidChangeNotification",
++	};
++
++	if (nc != NULL) {
++		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++			CFStringRef n = CFStringCreateWithCString(kCFAllocatorDefault, names[i], kCFStringEncodingUTF8);
++			if (n != NULL) {
++				((id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)(nc,
++				    sel_registerName("addObserverForName:object:queue:usingBlock:"),
++				    (id)n, NULL, NULL, ^(__unused id note) {
++					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC),
++					    dispatch_get_main_queue(), ^{ wifi_refresh_indicator(); });
++					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
++					    dispatch_get_main_queue(), ^{ wifi_refresh_indicator(); });
++				});
++				CFRelease(n);
++			}
++		}
++	}
++
++	/* Poll every 4 s on main queue so boot race, network switches, and live RSSI stay accurate without respring */
++	static dispatch_source_t timer;
++	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++	if (timer != NULL) {
++		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
++		    4 * NSEC_PER_SEC, 500 * NSEC_PER_MSEC);
++		dispatch_source_set_event_handler(timer, ^{
++			wifi_refresh_indicator();
++		});
++		dispatch_resume(timer);
++	}
++	say("hakios: wifi: status bar indicator sync started\n");
++}
++
  /* ---- battery state from hakios's Qualcomm charger stack ----------------------------------------- */
  
  /*
-@@ -534,24 +663,26 @@ unlock(void)
+@@ -534,24 +836,26 @@ unlock(void)
  }
  
  /*
@@ -7112,7 +7285,7 @@ index ed0d12f..8d19b0a 100644
  	}
  	return NO;
  }
-@@ -1540,26 +1671,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
+@@ -1540,26 +1844,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
  	return YES;
  }
  
@@ -7168,7 +7341,7 @@ index ed0d12f..8d19b0a 100644
  /*
   * Camera.app has no icon on the home screen (run 577): SpringBoard's icon model shows an icon whose app has a tag (SBAppTags: "still-camera") only when
   * the tag is in its visible tags, which come from MobileGestalt's answers (venice, arkit, any-telephony, ...), and "still-camera" is not there: this
-@@ -1606,13 +1758,107 @@ show_camera_icon(unsigned seconds)
+@@ -1606,13 +1931,107 @@ show_camera_icon(unsigned seconds)
  	});
  }
  
@@ -7277,7 +7450,7 @@ index ed0d12f..8d19b0a 100644
  	int token;
  
  	if (name == NULL) {
-@@ -1628,6 +1874,9 @@ hakios_springboard_init(void)
+@@ -1628,6 +2047,9 @@ hakios_springboard_init(void)
  		}
  		poster_log();
  		watch_for_faults();
@@ -7287,7 +7460,7 @@ index ed0d12f..8d19b0a 100644
  		{
  			/* the poster's stuck main thread only with its log (poster_log=1): its lines fill the kept ones */
  			char args[1024] = "";
-@@ -1674,8 +1923,24 @@ hakios_springboard_init(void)
+@@ -1674,8 +2096,24 @@ hakios_springboard_init(void)
  	plain_vibrancy();
  	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
  	    (IMP)lock_long_press);
@@ -7314,11 +7487,12 @@ index ed0d12f..8d19b0a 100644
  	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
  	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
  	/*
-@@ -1767,6 +2032,7 @@ hakios_springboard_init(void)
+@@ -1767,6 +2205,8 @@ hakios_springboard_init(void)
  		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
  		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
  		battery_post_notifications();
 +		audio_volume_sync_start();
++		wifi_indicator_sync_start();
  	});
  	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
  		unlock();
