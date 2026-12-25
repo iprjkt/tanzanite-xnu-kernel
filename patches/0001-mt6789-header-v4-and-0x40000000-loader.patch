@@ -226,10 +226,106 @@ index 890d534..0f2c8c0 100644
  		}
  		post(EVENT_SSID_CHANGED, NULL, 0);
 diff --git a/kernel/overlay/bsd/dev/hakios_audio.c b/kernel/overlay/bsd/dev/hakios_audio.c
-index 23946fa..7f63f18 100644
+index 23946fa..4fa2504 100644
 --- a/kernel/overlay/bsd/dev/hakios_audio.c
 +++ b/kernel/overlay/bsd/dev/hakios_audio.c
-@@ -347,4 +347,7 @@ hakios_audio_init(void)
+@@ -37,6 +37,9 @@
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+ #include <sys/hakios_audio.h>
++#ifndef FAKEKERNEL_H
++#include <sys/sysctl.h>
++#endif
+ #include <sys/systm.h>
+ #include <sys/uio.h>
+ #include <vm/vm_kern.h>
+@@ -285,6 +288,85 @@ hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation)
+ 	return *generation != 0;
+ }
+ 
++#ifndef FAKEKERNEL_H
++SYSCTL_DECL(_kern_hakios);
++
++static int
++sysctl_hakios_mute SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val;
++
++	lck_mtx_lock(&audio_lock);
++	val = volume_muted ? 1 : 0;
++	lck_mtx_unlock(&audio_lock);
++
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++
++	lck_mtx_lock(&audio_lock);
++	volume_muted = (val != 0);
++	volume_generation++;
++	lck_mtx_unlock(&audio_lock);
++	printf("hakios-audio: mute=%d\n", val != 0 ? 1 : 0);
++	return 0;
++}
++
++static int
++sysctl_hakios_volume SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val;
++
++	lck_mtx_lock(&audio_lock);
++	if (volume_muted) {
++		val = 0;
++	} else if (volume_below >= 48u * 8u) {
++		val = 1;
++	} else {
++		val = (int)(100u - (volume_below * 100u) / (48u * 8u));
++	}
++	lck_mtx_unlock(&audio_lock);
++
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	if (val < 0) {
++		val = 0;
++	}
++	if (val > 100) {
++		val = 100;
++	}
++
++	lck_mtx_lock(&audio_lock);
++	if (val == 0) {
++		volume_muted = true;
++		volume_below = 48u * 8u;
++	} else {
++		volume_muted = false;
++		volume_below = ((100u - (uint32_t)val) * 48u * 8u) / 100u;
++	}
++	volume_generation++;
++	lck_mtx_unlock(&audio_lock);
++	printf("hakios-audio: volume=%d%% (muted=%u below=%u.%03u dB)\n",
++	    val, volume_muted ? 1u : 0u, volume_below / 8u, (volume_below % 8u) * 125u);
++	return 0;
++}
++
++SYSCTL_PROC(_kern_hakios, OID_AUTO, mute,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
++    NULL, 0, sysctl_hakios_mute, "I",
++    "Hardware speaker mute (0=unmuted, 1=muted)");
++
++SYSCTL_PROC(_kern_hakios, OID_AUTO, volume,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
++    NULL, 0, sysctl_hakios_volume, "I",
++    "Hardware speaker master volume (0..100)");
++#endif
++
+ static const struct cdevsw audio_cdevsw = {
+ 	.d_open = audio_open, .d_close = audio_close, .d_read = eno_rdwrt, .d_write = audio_write,
+ 	.d_ioctl = audio_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+@@ -347,4 +429,7 @@ hakios_audio_init(void)
  	report_call = thread_call_allocate(audio_report, NULL);
  	audio_recording_init();
  	hakios_virtio_sound_init();
@@ -6830,7 +6926,7 @@ index 3c667b7..0178a5d 100644
  		/*
  		 * Any other app we are injected into (Preferences for the Apple ID 2FA sheet, the App Store):
 diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
-index ed0d12f..7d497a5 100644
+index ed0d12f..8d19b0a 100644
 --- a/userland/src/inject_sb.c
 +++ b/userland/src/inject_sb.c
 @@ -38,6 +38,7 @@
@@ -6841,7 +6937,142 @@ index ed0d12f..7d497a5 100644
  #include <notify.h>
  #include <pthread.h>
  #include <objc/message.h>
-@@ -534,24 +535,26 @@ unlock(void)
+@@ -229,6 +230,134 @@ snapshot_output_format(__unused id self, __unused SEL selector, __unused id snap
+ 	return getenv("HAKIOS_SNAPSHOT_JPEG") != NULL ? SNAPSHOT_FORMAT_JPEG : SNAPSHOT_FORMAT_PNG;
+ }
+ 
++/* ---- unified volume & hardware mute sync (Control Center + Volume buttons -> Ringtone + SIPA mute) ---- */
++
++static bool audio_vol_syncing;
++static int audio_last_muted = -1;
++static float audio_last_ring = -1.0f;
++
++static void
++audio_set_kernel_mute(int muted)
++{
++	int v = muted ? 1 : 0;
++
++	if (v == audio_last_muted) {
++		return;
++	}
++	if (sysctlbyname("kern.hakios.mute", NULL, NULL, &v, sizeof(v)) == 0) {
++		audio_last_muted = v;
++		say("hakios: audio: kern.hakios.mute=%d\n", v);
++	}
++}
++
++static void
++audio_sync_from_av(id sc, float vol)
++{
++	float ring_target;
++
++	if (sc == NULL || audio_vol_syncing) {
++		return;
++	}
++	audio_vol_syncing = true;
++	if (vol <= 0.001f) {
++		audio_set_kernel_mute(1);
++		ring_target = 0.0625f;
++	} else {
++		audio_set_kernel_mute(0);
++		ring_target = vol < 0.0625f ? 0.0625f : (vol > 1.0f ? 1.0f : vol);
++	}
++	if (audio_last_ring < 0.0f || (ring_target - audio_last_ring) > 0.005f || (audio_last_ring - ring_target) > 0.005f) {
++		((BOOL (*)(id, SEL, float, id))objc_msgSend)(sc, sel_registerName("setVolumeTo:forCategory:"),
++		    ring_target, (id)CFSTR("Ringtone"));
++		audio_last_ring = ring_target;
++	}
++	audio_vol_syncing = false;
++}
++
++static void
++audio_volume_subscribe(id sc)
++{
++	CFStringRef notifs[2] = { CFSTR("SystemVolumeDidChange"), CFSTR("ServerConnectionDied") };
++	CFArrayRef notif_list = CFArrayCreate(kCFAllocatorDefault, (const void **)notifs, 2, &kCFTypeArrayCallBacks);
++
++	if (notif_list != NULL) {
++		id err = NULL;
++		((BOOL (*)(id, SEL, id, id, id *))objc_msgSend)(sc, sel_registerName("setAttribute:forKey:error:"),
++		    (id)notif_list, (id)CFSTR("AVSystemController_NotificationsToRegisterAttribute"), &err);
++		CFRelease(notif_list);
++	}
++}
++
++static void
++audio_volume_sync_start(void)
++{
++	dlopen("/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience", RTLD_LAZY);
++	Class avsc_cls = objc_getClass("AVSystemController");
++	if (avsc_cls == NULL) {
++		say("hakios: audio: AVSystemController unavailable\n");
++		return;
++	}
++	id sc = ((id (*)(Class, SEL))objc_msgSend)(avsc_cls, sel_registerName("sharedAVSystemController"));
++	if (sc == NULL) {
++		return;
++	}
++
++	audio_volume_subscribe(sc);
++
++	Class nc_cls = objc_getClass("NSNotificationCenter");
++	id nc = nc_cls ? ((id (*)(Class, SEL))objc_msgSend)(nc_cls, sel_registerName("defaultCenter")) : NULL;
++	if (nc != NULL) {
++		((id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)(nc,
++		    sel_registerName("addObserverForName:object:queue:usingBlock:"),
++		    (id)CFSTR("SystemVolumeDidChange"), NULL, NULL, ^(id note) {
++			if (audio_vol_syncing || note == NULL) {
++				return;
++			}
++			id info = ((id (*)(id, SEL))objc_msgSend)(note, sel_registerName("userInfo"));
++			if (info == NULL) {
++				return;
++			}
++			id cat_obj = ((id (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("objectForKey:"),
++			    (id)CFSTR("AudioCategory"));
++			id vol_obj = ((id (*)(id, SEL, id))objc_msgSend)(info, sel_registerName("objectForKey:"),
++			    (id)CFSTR("Volume"));
++			if (cat_obj == NULL || vol_obj == NULL) {
++				return;
++			}
++			const char *cat = ((const char *(*)(id, SEL))objc_msgSend)(cat_obj, sel_registerName("UTF8String"));
++			float vol = ((float (*)(id, SEL))objc_msgSend)(vol_obj, sel_registerName("floatValue"));
++			if (cat == NULL) {
++				return;
++			}
++			if (strcmp(cat, "Audio/Video") == 0 || strcmp(cat, "MediaPlayback") == 0) {
++				audio_sync_from_av(sc, vol);
++			} else if (strcmp(cat, "Ringtone") == 0) {
++				audio_last_ring = vol;
++				if (vol > 0.065f) {
++					audio_set_kernel_mute(0);
++				}
++			}
++		});
++		((id (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)(nc,
++		    sel_registerName("addObserverForName:object:queue:usingBlock:"),
++		    (id)CFSTR("ServerConnectionDied"), NULL, NULL, ^(__unused id note) {
++			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++				id cur_sc = ((id (*)(Class, SEL))objc_msgSend)(avsc_cls, sel_registerName("sharedAVSystemController"));
++				if (cur_sc != NULL) {
++					audio_volume_subscribe(cur_sc);
++				}
++			});
++		});
++	}
++
++	float init_vol = 0.5f;
++	if (((BOOL (*)(id, SEL, float *, id))objc_msgSend)(sc, sel_registerName("getVolume:forCategory:"),
++	    &init_vol, (id)CFSTR("Audio/Video"))) {
++		audio_sync_from_av(sc, init_vol);
++	}
++	say("hakios: audio: volume sync active (init Audio/Video=%.3f)\n", init_vol);
++}
++
+ /* ---- battery state from hakios's Qualcomm charger stack ----------------------------------------- */
+ 
+ /*
+@@ -534,24 +663,26 @@ unlock(void)
  }
  
  /*
@@ -6881,7 +7112,7 @@ index ed0d12f..7d497a5 100644
  	}
  	return NO;
  }
-@@ -1540,26 +1543,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
+@@ -1540,26 +1671,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
  	return YES;
  }
  
@@ -6937,7 +7168,7 @@ index ed0d12f..7d497a5 100644
  /*
   * Camera.app has no icon on the home screen (run 577): SpringBoard's icon model shows an icon whose app has a tag (SBAppTags: "still-camera") only when
   * the tag is in its visible tags, which come from MobileGestalt's answers (venice, arkit, any-telephony, ...), and "still-camera" is not there: this
-@@ -1606,13 +1630,107 @@ show_camera_icon(unsigned seconds)
+@@ -1606,13 +1758,107 @@ show_camera_icon(unsigned seconds)
  	});
  }
  
@@ -7046,7 +7277,7 @@ index ed0d12f..7d497a5 100644
  	int token;
  
  	if (name == NULL) {
-@@ -1628,6 +1746,9 @@ hakios_springboard_init(void)
+@@ -1628,6 +1874,9 @@ hakios_springboard_init(void)
  		}
  		poster_log();
  		watch_for_faults();
@@ -7056,7 +7287,7 @@ index ed0d12f..7d497a5 100644
  		{
  			/* the poster's stuck main thread only with its log (poster_log=1): its lines fill the kept ones */
  			char args[1024] = "";
-@@ -1674,8 +1795,24 @@ hakios_springboard_init(void)
+@@ -1674,8 +1923,24 @@ hakios_springboard_init(void)
  	plain_vibrancy();
  	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
  	    (IMP)lock_long_press);
@@ -7083,6 +7314,14 @@ index ed0d12f..7d497a5 100644
  	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
  	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
  	/*
+@@ -1767,6 +2032,7 @@ hakios_springboard_init(void)
+ 		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
+ 		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
+ 		battery_post_notifications();
++		audio_volume_sync_start();
+ 	});
+ 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
+ 		unlock();
 diff --git a/userland/src/var_store.c b/userland/src/var_store.c
 index c7fc750..940c70c 100644
 --- a/userland/src/var_store.c

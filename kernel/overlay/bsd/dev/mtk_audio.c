@@ -969,11 +969,18 @@ mtk_audio_feeder(__unused void *param, __unused wait_result_t wr)
 			/*
 			 * Wake SIPA amplifiers as soon as an active audio stream begins (got > 0,
 			 * including mediaserverd's lead-in silence) or non-silent audio arrives.
+			 * When muted at 0%, immediately power off SIPA amplifiers for true zero-noise
+			 * hardware mute.
 			 * On a cold wake-up, resync the DMA write pointer (sipa_set_power takes ~13 ms)
 			 * and pre-roll up to 100 ms of silence before the first non-silent transient so
 			 * short UI sounds like lock.caf (20-130 ms) never play into muted ramping PAs.
 			 */
-			if (got > 0 || peak > SILENCE_THRESH) {
+			if (vol_muted) {
+				silent_frames += need;
+				if (pa_is_on) {
+					sipa_set_power(false);
+				}
+			} else if (got > 0 || peak > SILENCE_THRESH) {
 				silent_frames = 0;
 				if (!pa_is_on) {
 					sipa_set_power(true);
