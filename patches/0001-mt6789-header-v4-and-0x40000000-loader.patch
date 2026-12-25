@@ -6595,7 +6595,7 @@ index 44dcef6..5f1cd7a 100644
  3:  wfe
      b       3b
 diff --git a/system/select-system.py b/system/select-system.py
-index d8b865c..7670a7e 100755
+index d8b865c..878c9c9 100755
 --- a/system/select-system.py
 +++ b/system/select-system.py
 @@ -91,7 +91,8 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
@@ -6608,6 +6608,22 @@ index d8b865c..7670a7e 100755
  SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
  KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
  
+@@ -132,7 +133,15 @@ def mode_bits(text):
+     return mode
+ 
+ 
++# frameworks whose default.metallib is required at launch (Photos' Tungsten PXGMetalRenderer asserts on it)
++KEEP_METALLIBS = ('System/Library/PrivateFrameworks/PhotosUICore.framework/default.metallib',)
++# PlugIns binaries bigger than SMALL (4 MB) that system apps require (Files.app's "On My iPhone" provider)
++KEEP_PLUGINS = ('System/Library/Frameworks/FileProvider.framework/PlugIns/LocalStorageFileProvider.appex/LocalStorageFileProvider',)
++
++
+ def wanted_file(path, size):
++    if path in KEEP_METALLIBS or path in KEEP_PLUGINS:
++        return True
+     lproj = re.search(r'/([^/]+)\.lproj/', path)
+     if lproj and lproj.group(1) not in KEEP_LANG:
+         return False
 diff --git a/tests/audio_device_test.c b/tests/audio_device_test.c
 index e091e53..0c7d9dd 100644
 --- a/tests/audio_device_test.c
@@ -6778,7 +6794,7 @@ index bc1c05b..51bac7e 100644
 +          goto err_free_kmod_dev;
 +    }
 diff --git a/userland/build.sh b/userland/build.sh
-index 2785c1d..43ce454 100755
+index 2785c1d..6481a30 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
 @@ -112,9 +112,11 @@ IOS_JOBS=${JOBS-"
@@ -6790,7 +6806,7 @@ index 2785c1d..43ce454 100755
  # MORE_JOBS="label ...": other the system jobs added to the list for a run (the wallpaper's: com.apple.mediaserverd,
 -# which decodes HEIC -- the posters' pictures -- for every process)
 +# which decodes HEIC -- the posters' pictures -- for every process, and ImageConversionService for poster thumbnails)
-+MORE_JOBS=${MORE_JOBS-"com.apple.photos.ImageConversionService"}
++MORE_JOBS=${MORE_JOBS-"com.apple.photos.ImageConversionService com.apple.FileProvider com.apple.FileCoordination com.apple.quicklook.ThumbnailsAgent"}
  [ -n "$MORE_JOBS" ] && IOS_JOBS="$IOS_JOBS $MORE_JOBS"
  # DROP_JOBS="label ...": jobs left out for a run (com.apple.chronod: no widget extensions, run 326)
  for j in $DROP_JOBS; do IOS_JOBS=$(echo " $IOS_JOBS " | tr '\n\t' '  ' | sed "s/ $j / /g"); done
@@ -6847,16 +6863,24 @@ index 2785c1d..43ce454 100755
  # the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and so not in
  # the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1; the first phone's radio,
  # connsys_step=17, without the Qualcomm phone's firmware beside it)
-@@ -507,6 +532,8 @@ for f in extensions.plist extensions.plist.sig; do
+@@ -507,6 +532,16 @@ for f in extensions.plist extensions.plist.sig; do
  	[ -f $SYSFILES/rootfs/System/Library/xpc/$f ] && cp $SYSFILES/rootfs/System/Library/xpc/$f root/xpc/
  done
  [ -d root/lib/HakiosAudio.driver ] && ln -s /hakios/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
 +[ -d "$SYSFILES/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ] && \
 +	cp -a "$SYSFILES/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" root/hal/
++if [ -f "$SYSFILES/rootfs/System/Library/PrivateFrameworks/PhotosUICore.framework/default.metallib" ]; then
++	mkdir -p root/ovl/PhotosUICore
++	cp "$SYSFILES/rootfs/System/Library/PrivateFrameworks/PhotosUICore.framework/default.metallib" root/ovl/PhotosUICore/
++fi
++if [ -f "$SYSFILES/rootfs/System/Library/Frameworks/FileProvider.framework/PlugIns/LocalStorageFileProvider.appex/LocalStorageFileProvider" ]; then
++	mkdir -p root/ovl/LocalStorageFileProvider
++	cp "$SYSFILES/rootfs/System/Library/Frameworks/FileProvider.framework/PlugIns/LocalStorageFileProvider.appex/LocalStorageFileProvider" root/ovl/LocalStorageFileProvider/
++fi
  # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
  # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/hakios_image.c)
  python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs hakios=root | tail -1
-@@ -679,6 +706,8 @@ if [ -f $SYSFILES/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
+@@ -679,6 +714,8 @@ if [ -f $SYSFILES/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
  	# our audio device, where the audio server looks for such plug-ins (and for no others: Apple's are left out)
  	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
  	ln -s /hakios/lib/HakiosAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver
@@ -6918,20 +6942,222 @@ index 6fc484d..117891f 100644
  	if ((image->invert || alpha_first) && (flipped = calloc(row, (size_t)image->height)) != NULL) {
  		for (GLsizei y = 0; y < image->height; y++) {
  			const uint8_t *from = base + row * (size_t)(image->invert ? image->height - 1 - y : y);
+diff --git a/userland/src/hakiosmetal.m b/userland/src/hakiosmetal.m
+index 333f24e..fe4b8fb 100644
+--- a/userland/src/hakiosmetal.m
++++ b/userland/src/hakiosmetal.m
+@@ -596,11 +596,14 @@ gpu_param(io_connect_t gpu, uint32_t which, uint64_t *value)
+ @interface HakiosMetalTexture : _MTLResource {
+ 	HakiosMetalDevice *_owner;
+ 	struct rwm_texture *_core; /* the texture, its shape, its surfaces: src/metal/texture.cpp */
++	IOSurfaceRef _iosurface;   /* retained backing IOSurface for CAMetalDrawable presentation */
+ 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
+ }
+ @property (readonly) struct rwa_texture *mesaTexture;
+ - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device core:(struct rwm_texture *)core;
+ - (struct rwm_texture *)hakiosCore;
++- (IOSurfaceRef)hakiosIOSurface;
++- (void)setHakiosIOSurface:(IOSurfaceRef)surface;
+ - (void)hakiosCopyIn;
+ - (void)hakiosCopyInNow;
+ /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
+@@ -2078,6 +2081,114 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+  * CoreAnimation does not test what it gets back, so a bare nil becomes a CAMetalDrawable
+  * whose -texture is nil, and the application finds out later and somewhere else.
+  */
++/*
++ * CAMetalLayer presents via CAImageQueue backed by IOSurfaceSharedEvent fences, which MiniIOSurface
++ * does not implement yet (IOSurfaceSharedEventAddEventListener -> kIOReturnUnsupported). Without
++ * the shared-event fence completion, backboardd never flips the CAImageQueue slot and composites
++ * black even though Mali-G57 rendered the IOSurface cleanly (e.g. Photos Library's PXGMetalRenderer).
++ * Swizzle -[CAMetalDrawable present*] once per process to bump the IOSurface seed and assign the
++ * rendered IOSurface directly to layer.contents (with CATransaction actions disabled) so backboardd
++ * composites every presented Metal frame immediately.
++ */
++static IMP rw_orig_drawable_present;
++static IMP rw_orig_drawable_present_at_time;
++static IMP rw_orig_drawable_present_after_min;
++
++static IOSurfaceRef
++rw_drawable_surface(id drawable)
++{
++	id tex = ((id (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("texture"));
++
++	if (tex != nil && [tex isKindOfClass:[HakiosMetalTexture class]]) {
++		return [(HakiosMetalTexture *)tex hakiosIOSurface];
++	}
++	return NULL;
++}
++
++static void
++rw_drawable_bump_seed(IOSurfaceRef surf)
++{
++	if (surf != NULL) {
++		IOSurfaceLock(surf, 0, NULL);
++		IOSurfaceUnlock(surf, 0, NULL);
++	}
++}
++
++static void
++rw_drawable_commit_layer(id drawable, IOSurfaceRef surf)
++{
++	if (surf == NULL) {
++		return;
++	}
++	id layer = ((id (*)(id, SEL))objc_msgSend)(drawable, sel_registerName("layer"));
++	if (layer == nil) {
++		return;
++	}
++	Class catx = objc_getClass("CATransaction");
++	if (catx != Nil) {
++		((void (*)(Class, SEL))objc_msgSend)(catx, sel_registerName("begin"));
++		((void (*)(Class, SEL, BOOL))objc_msgSend)(catx, sel_registerName("setDisableActions:"), YES);
++		((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)surf);
++		((void (*)(Class, SEL))objc_msgSend)(catx, sel_registerName("commit"));
++	} else {
++		((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)surf);
++	}
++}
++
++static void
++rw_drawable_present(id self, SEL cmd)
++{
++	IOSurfaceRef surf = rw_drawable_surface(self);
++
++	rw_drawable_bump_seed(surf);
++	((void (*)(id, SEL))rw_orig_drawable_present)(self, cmd);
++	rw_drawable_commit_layer(self, surf);
++}
++
++static void
++rw_drawable_present_at_time(id self, SEL cmd, double t)
++{
++	IOSurfaceRef surf = rw_drawable_surface(self);
++
++	rw_drawable_bump_seed(surf);
++	((void (*)(id, SEL, double))rw_orig_drawable_present_at_time)(self, cmd, t);
++	rw_drawable_commit_layer(self, surf);
++}
++
++static void
++rw_drawable_present_after_min(id self, SEL cmd, double d)
++{
++	IOSurfaceRef surf = rw_drawable_surface(self);
++
++	rw_drawable_bump_seed(surf);
++	((void (*)(id, SEL, double))rw_orig_drawable_present_after_min)(self, cmd, d);
++	rw_drawable_commit_layer(self, surf);
++}
++
++static void
++rw_install_cametal_present_hook(void)
++{
++	static dispatch_once_t once;
++
++	dispatch_once(&once, ^{
++		Class cls = objc_getClass("CAMetalDrawable");
++		Method m;
++
++		if (cls == Nil) {
++			return;
++		}
++		if ((m = class_getInstanceMethod(cls, sel_registerName("present"))) != NULL) {
++			rw_orig_drawable_present = method_setImplementation(m, (IMP)rw_drawable_present);
++		}
++		if ((m = class_getInstanceMethod(cls, sel_registerName("presentAtTime:"))) != NULL) {
++			rw_orig_drawable_present_at_time = method_setImplementation(m, (IMP)rw_drawable_present_at_time);
++		}
++		if ((m = class_getInstanceMethod(cls, sel_registerName("presentAfterMinimumDuration:"))) != NULL) {
++			rw_orig_drawable_present_after_min = method_setImplementation(m, (IMP)rw_drawable_present_after_min);
++		}
++	});
++}
++
+ - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
+ {
+ 	/* the road is the core's (src/metal/import.cpp); here are Metal's descriptor and the object made */
+@@ -2103,6 +2214,10 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 
+ 	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self core:core];
+ 
++	if (made != nil && s != NULL && p == 0) {
++		[made setHakiosIOSurface:(IOSurfaceRef)s];
++		rw_install_cametal_present_hook();
++	}
+ 	if (made != nil && road.kind == RWM_IMPORT_COPY_IN) {
+ 		[made hakiosCopyIn];   /* (now, or at -commit on the driver's thread) */
+ 	}
+@@ -2496,6 +2611,10 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 
+ - (void)dealloc
+ {
++	if (_iosurface != NULL) {
++		CFRelease(_iosurface);
++		_iosurface = NULL;
++	}
+ 	if (_core != NULL) {
+ 		rwm_texture_free(_core);
+ 	}
+@@ -2504,6 +2623,17 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 
+ - (struct rwa_texture *)mesaTexture { return rwm_texture_mesa(_core); }
+ - (struct rwm_texture *)hakiosCore { return _core; }
++- (IOSurfaceRef)hakiosIOSurface { return _iosurface; }
++- (void)setHakiosIOSurface:(IOSurfaceRef)surface
++{
++	if (_iosurface == surface) {
++		return;
++	}
++	if (_iosurface != NULL) {
++		CFRelease(_iosurface);
++	}
++	_iosurface = surface != NULL ? (IOSurfaceRef)CFRetain(surface) : NULL;
++}
+ 
+ /* over a texture of the core's that is made already (src/metal/import.cpp), which it takes: freed with
+  * this object, and at once when this object cannot be made */
 diff --git a/userland/src/init.c b/userland/src/init.c
-index 645b859..c3721e7 100644
+index 645b859..17c89ad 100644
 --- a/userland/src/init.c
 +++ b/userland/src/init.c
-@@ -1395,6 +1395,13 @@ main(int argc, char **argv, char **envp)
+@@ -101,6 +101,17 @@ bind_dir(const char *from, const char *to)
+ 	return ok;
+ }
+ 
++static int
++bind_union_dir(const char *from, const char *to)
++{
++	int ok = mount("bindfs", to, MNT_RDONLY | MNT_UNION, (void *)from) == 0;
++
++	if (!ok) {
++		printf("  bindfs union %s on %s: %s\n", from, to, strerror(errno));
++	}
++	return ok;
++}
++
+ /* An empty directory that is not on the volume, for a mount point (sysctl kern.apfs_synthetic). */
+ static int
+ synthetic_dir(const char *path)
+@@ -1395,6 +1406,23 @@ main(int argc, char **argv, char **envp)
  
  		if (dev != NULL) {
  			flash_root(dev);
 +		} else {
-+			struct stat hal_st;
++			struct stat ovl_st;
 +
-+			if (stat(in_image("/hal"), &hal_st) == 0) {
++			if (stat(in_image("/hal"), &ovl_st) == 0) {
 +				check(bind_dir(in_image("/hal"), "/System/Library/Audio/Plug-Ins/HAL"),
 +				    "our HAL plug-ins (HakiosAudio + BTAudioHALPlugin) on /System/Library/Audio/Plug-Ins/HAL");
++			}
++			if (stat(in_image("/ovl/PhotosUICore"), &ovl_st) == 0) {
++				check(bind_union_dir(in_image("/ovl/PhotosUICore"),
++				    "/System/Library/PrivateFrameworks/PhotosUICore.framework"),
++				    "PhotosUICore default.metallib overlay");
++			}
++			if (stat(in_image("/ovl/LocalStorageFileProvider"), &ovl_st) == 0) {
++				check(bind_union_dir(in_image("/ovl/LocalStorageFileProvider"),
++				    "/System/Library/Frameworks/FileProvider.framework/PlugIns/LocalStorageFileProvider.appex"),
++				    "LocalStorageFileProvider appex binary overlay");
 +			}
  		}
  	}
