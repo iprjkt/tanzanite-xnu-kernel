@@ -18,6 +18,7 @@ cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_haptic.c" "$ROOT/kernel/overlay/bsd/
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c" "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c" "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c"
 [ -f "$UPSTREAM/userland/com.hakios.dropbear.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.dropbear.plist" "$ROOT/userland/com.hakios.dropbear.plist"
+[ -f "$UPSTREAM/userland/com.hakios.jbprep.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.jbprep.plist" "$ROOT/userland/com.hakios.jbprep.plist"
 [ -f "$UPSTREAM/tools/mk-dropbear.sh" ] && cp -f "$UPSTREAM/tools/mk-dropbear.sh" "$ROOT/tools/mk-dropbear.sh"
 git -C "$UPSTREAM" diff > "$PATCH"
 

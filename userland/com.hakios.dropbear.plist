@@ -15,7 +15,7 @@
 		<key>HOME</key>
 		<string>/private/var/root</string>
 		<key>PATH</key>
-		<string>/hakios/bin:/usr/sbin:/usr/bin:/sbin:/bin</string>
+		<string>/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/sbin:/var/jb/bin:/hakios/bin:/usr/sbin:/usr/bin:/sbin:/bin</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>

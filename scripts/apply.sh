@@ -23,6 +23,7 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c"
 [ -f "$ROOT/userland/com.hakios.dropbear.plist" ] && cp -f "$ROOT/userland/com.hakios.dropbear.plist" "$UPSTREAM/userland/com.hakios.dropbear.plist"
+[ -f "$ROOT/userland/com.hakios.jbprep.plist" ] && cp -f "$ROOT/userland/com.hakios.jbprep.plist" "$UPSTREAM/userland/com.hakios.jbprep.plist"
 [ -f "$ROOT/tools/mk-dropbear.sh" ] && cp -f "$ROOT/tools/mk-dropbear.sh" "$UPSTREAM/tools/mk-dropbear.sh" && chmod +x "$UPSTREAM/tools/mk-dropbear.sh"
 
 for p in "$ROOT"/patches/*.patch; do
