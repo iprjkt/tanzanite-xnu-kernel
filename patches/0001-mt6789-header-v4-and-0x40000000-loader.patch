@@ -1864,7 +1864,7 @@ index 9bc4815..af3d163 100644
  		for (unsigned i = 0; i < 3; i++) {
  			struct key *k = &keys[i];
 diff --git a/kernel/overlay/bsd/dev/mtk_mali.c b/kernel/overlay/bsd/dev/mtk_mali.c
-index 8641f57..aa2f9e3 100644
+index 8641f57..03b8f5d 100644
 --- a/kernel/overlay/bsd/dev/mtk_mali.c
 +++ b/kernel/overlay/bsd/dev/mtk_mali.c
 @@ -21,6 +21,7 @@
@@ -2080,15 +2080,8 @@ index 8641f57..aa2f9e3 100644
 +		if ((vgpu_en & 1u) == 0) {
 +			(void)pmic89_write(MT6366_BUCK_VGPU_EN, vgpu_en | 1u);
 +			delay(200);
- 		}
--	}
--	reached = 2;
- 
--	/* 3: inside the block, which now has power and a bus */
--	mfgcfg = ml_io_map(MFGCFG_PHYS, 0x1000);
--	mali = ml_io_map(MALI_PHYS, 0x4000);
--	wr(mfgcfg, 0x008, 1u);                  /* MFG_CG_CLR: BG3D runs */
--	reached = 3;
++		}
++
 +		/* MFG0 then MFG1 + infracfg_ao bus protection release */
 +		for (unsigned i = 0; i < 2; i++) {
 +			if (!domain_on_at(PWR89_STATUS, PWR89_STATUS_2ND, domains_mt6789[i].con,
@@ -2103,8 +2096,15 @@ index 8641f57..aa2f9e3 100644
 +				wr(infracfg, 0x718, 0x00000060u);
 +				wr(infracfg, 0x2ac, 0x00200000u);
 +			}
-+		}
-+
+ 		}
+-	}
+-	reached = 2;
+ 
+-	/* 3: inside the block, which now has power and a bus */
+-	mfgcfg = ml_io_map(MFGCFG_PHYS, 0x1000);
+-	mali = ml_io_map(MALI_PHYS, 0x4000);
+-	wr(mfgcfg, 0x008, 1u);                  /* MFG_CG_CLR: BG3D runs */
+-	reached = 3;
 +		/* mfg_ref_sel (CLK_CFG_4 @ 0x50): ungate (bit 23), select parent 2 (mainpll_d6 = 364 MHz),
 +		 * and keep mfg_pll_sel (bit 18) on mfg_ref_ck (0) */
 +		wr(topckgen, 0x58, (3u << 16) | (1u << 18) | (1u << 23));
@@ -2245,12 +2245,12 @@ index 8641f57..aa2f9e3 100644
 +	 * fragment chains (~400+ us) sleep almost immediately on GICv3 JOB_IRQ to keep CPU cores free.
 +	 */
 +	int spins = (mali_irq_attached && fragment) ? 2 : 12;
++
++	for (int i = 0; i < spins; i++) {
++		uint32_t raw = rd(mali, at);
  
 -	for (int i = 0; i < 20; i++) {
 -		if ((rd(mali, at) & mask) == want) {
-+	for (int i = 0; i < spins; i++) {
-+		uint32_t raw = rd(mali, at);
-+
 +		if ((raw & mask) == want) {
  			return true;
  		}
@@ -2385,7 +2385,7 @@ index 8641f57..aa2f9e3 100644
  
  /*
   * The last buffers handed GPU addresses, and whether they have been taken out of the tables
-@@ -720,7 +999,8 @@ describe_address(uint64_t address)
+@@ -720,10 +999,26 @@ describe_address(uint64_t address)
  
  /* The last job that did not finish, to be repeated where the end of the log keeps it. */
  static struct {
@@ -2395,7 +2395,80 @@ index 8641f57..aa2f9e3 100644
  	uint64_t chain, transtab, walk[3];      /* the tables the GPU had, and their entries for the fault's address */
  } last_failure;
  
-@@ -808,18 +1088,71 @@ mtk_mali_parameter(uint32_t which, uint64_t *value)
++#define MALI_PENDING_FREE_MAX 256
++static struct {
++	uint64_t start, size;
++} mali_pending_free[MALI_PENDING_FREE_MAX];
++static uint32_t mali_pending_free_count;
++
++static void
++mali_drain_pending_free_locked(void)
++{
++	for (uint32_t i = 0; i < mali_pending_free_count; i++) {
++		mali_va_free_locked(mali_pending_free[i].start, mali_pending_free[i].size);
++	}
++	mali_pending_free_count = 0;
++}
++
+ bool
+ mtk_mali_map(uint64_t gpu, uint64_t phys)
+ {
+@@ -735,6 +1030,54 @@ mtk_mali_map(uint64_t gpu, uint64_t phys)
+ 	return done;
+ }
+ 
++/*
++ * Map a contiguous physical range [phys .. phys + length) at [gpu .. gpu + length) in 4 KB GPU
++ * pages with one mali_lock acquisition and one FlushPoC_DcacheRegion() per L3 page-table span
++ * (up to 512x fewer cache-flush barriers than mapping one 4 KB page at a time).
++ */
++bool mtk_mali_map_range(uint64_t gpu, uint64_t phys, uint64_t length);
++bool
++mtk_mali_map_range(uint64_t gpu, uint64_t phys, uint64_t length)
++{
++	uint64_t offset = 0;
++
++	if ((length & 0xfffu) != 0) {
++		return false;
++	}
++	lck_mtx_lock(&mali_lock);
++	if (pt_top == NULL && (pt_top = pt_page(&pt_top_phys)) == NULL) {
++		lck_mtx_unlock(&mali_lock);
++		return false;
++	}
++	while (offset < length) {
++		uint64_t cur_gpu = gpu + offset;
++		uint64_t *middle = pt_below(&pt_top[(cur_gpu >> 30) & 31]);
++		uint64_t *bottom;
++
++		if (middle == NULL || (bottom = pt_below(&middle[(cur_gpu >> 21) & 511])) == NULL) {
++			lck_mtx_unlock(&mali_lock);
++			return false;
++		}
++		uint32_t start_idx = (uint32_t)((cur_gpu >> 12) & 511);
++		uint32_t remain_pages = (uint32_t)((length - offset) >> 12);
++		uint32_t chunk = 512u - start_idx;
++
++		if (chunk > remain_pages) {
++			chunk = remain_pages;
++		}
++		for (uint32_t i = 0; i < chunk; i++) {
++			uint64_t p = phys + offset + ((uint64_t)i << 12);
++
++			bottom[start_idx + i] = (p & PTE_ADDRESS) | PTE_AF | PTE_SH_INNER | PTE_AP_RW | PTE_PAGE;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)&bottom[start_idx], chunk * sizeof(uint64_t));
++		offset += (uint64_t)chunk << 12;
++	}
++	pt_dirty = true;
++	lck_mtx_unlock(&mali_lock);
++	return true;
++}
++
+ void mtk_mali_mapped(void);
+ 
+ bool
+@@ -808,18 +1151,82 @@ mtk_mali_parameter(uint32_t which, uint64_t *value)
  	}
  }
  
@@ -2470,28 +2543,97 @@ index 8641f57..aa2f9e3 100644
 +			break;
 +		}
 +	}
++	if (address == 0 && mali_pending_free_count != 0) {
++		lck_mtx_unlock(&mali_lock);
++		lck_mtx_lock(&mali_job_lock);
++		lck_mtx_lock(&mali_lock);
++		as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
++		pt_dirty = false;
++		mali_drain_pending_free_locked();
++		lck_mtx_unlock(&mali_lock);
++		lck_mtx_unlock(&mali_job_lock);
++		return mtk_mali_address(size);
++	}
 +	if (address != 0) {
  		mali_recent[mali_recent_next % MALI_RECENT].address = address;
  		mali_recent[mali_recent_next % MALI_RECENT].size = size;
  		mali_recent[mali_recent_next % MALI_RECENT].freed = 0;
-@@ -833,6 +1166,8 @@ mtk_mali_address(uint64_t size)
+@@ -833,30 +1240,66 @@ mtk_mali_address(uint64_t size)
  void
  mtk_mali_unmap(uint64_t gpu, uint64_t size)
  {
 +	uint64_t span = (size + 0xffffull) & ~0xffffull;
++	bool defer = false;
 +
  	lck_mtx_lock(&mali_lock);
  	for (int i = 0; i < MALI_RECENT; i++) {
  		if (mali_recent[i].address == gpu && mali_recent[i].size != 0) {
-@@ -857,6 +1192,7 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
+ 			mali_recent[i].freed = 1;
+ 		}
+ 	}
+-	for (uint64_t at = gpu; at < gpu + size; at += 4096) {        /* the GPU's pages, not the kernel's 16 KB */
+-		uint64_t *entry = &pt_top[(at >> 30) & 31];
++	uint64_t at = gpu, end = gpu + size;
+ 
+-		if (!(*entry & 1)) {
++	while (at < end) {              /* batch-clear each contiguous L3 page-table span with one D-cache flush */
++		uint64_t *top_e = &pt_top[(at >> 30) & 31];
++
++		if (!(*top_e & 1)) {
++			at = (at + (1ull << 30)) & ~((1ull << 30) - 1ull);
+ 			continue;
+ 		}
+-		entry = &((uint64_t *)phystokv(*entry & PTE_ADDRESS))[(at >> 21) & 511];
+-		if (!(*entry & 1)) {
++		uint64_t *mid_e = &((uint64_t *)phystokv(*top_e & PTE_ADDRESS))[(at >> 21) & 511];
++
++		if (!(*mid_e & 1)) {
++			at = (at + (1ull << 21)) & ~((1ull << 21) - 1ull);
+ 			continue;
+ 		}
+-		entry = &((uint64_t *)phystokv(*entry & PTE_ADDRESS))[(at >> 12) & 511];
+-		*entry = 0;
+-		FlushPoC_DcacheRegion((vm_offset_t)entry, sizeof(*entry));
++		uint64_t *bottom = (uint64_t *)phystokv(*mid_e & PTE_ADDRESS);
++		uint32_t start_idx = (uint32_t)((at >> 12) & 511);
++		uint32_t remain_pages = (uint32_t)((end - at + 4095ull) >> 12);
++		uint32_t chunk = 512u - start_idx;
++
++		if (chunk > remain_pages) {
++			chunk = remain_pages;
++		}
++		for (uint32_t i = 0; i < chunk; i++) {
++			bottom[start_idx + i] = 0;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)&bottom[start_idx], chunk * sizeof(uint64_t));
++		at += (uint64_t)chunk << 12;
++	}
++	/*
++	 * On Mali-G57 (!mali_fastmap), defer AS0 TLB flush + VA recycle into the next mtk_mali_submit()
++	 * (which already acquires mali_job_lock and checks pt_dirty), preventing kDrmGemClose from
++	 * stalling for 1-3 ms behind an active GPU job during widget/UI churn.
++	 */
++	if (!mali_fastmap && hakios_board_has(HAKIOS_HAS_GPU_MALI_G57) && mali_pending_free_count < MALI_PENDING_FREE_MAX) {
++		mali_pending_free[mali_pending_free_count].start = gpu;
++		mali_pending_free[mali_pending_free_count].size = span;
++		mali_pending_free_count++;
++		pt_dirty = true;
++		defer = true;
+ 	}
+ 	lck_mtx_unlock(&mali_lock);
++	if (defer) {
++		return;
++	}
  	lck_mtx_lock(&mali_job_lock);                   /* an entry taken out: the TLB may hold it */
  	lck_mtx_lock(&mali_lock);
  	as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
++	pt_dirty = false;
++	mali_drain_pending_free_locked();
 +	mali_va_free_locked(gpu, span);                 /* safe to recycle VA only after TLB flush */
  	lck_mtx_unlock(&mali_lock);
  	lck_mtx_unlock(&mali_job_lock);
  }
-@@ -871,12 +1207,13 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
+@@ -871,12 +1314,13 @@ mtk_mali_unmap(uint64_t gpu, uint64_t size)
  void
  mtk_mali_mapped(void)
  {
@@ -2507,18 +2649,19 @@ index 8641f57..aa2f9e3 100644
  	lck_mtx_unlock(&mali_lock);
  	lck_mtx_unlock(&mali_job_lock);
  }
-@@ -909,6 +1246,10 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+@@ -909,6 +1353,11 @@ mtk_mali_submit(uint64_t chain, bool fragment)
  
  	lck_mtx_lock(&mali_job_lock);
  	lck_mtx_lock(&mali_lock);
 +	if (pt_dirty && !mali_fastmap) {
 +		as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
 +		pt_dirty = false;
++		mali_drain_pending_free_locked();
 +	}
  	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
  	wr(mali, js + JS_HEAD_NEXT_LO, (uint32_t)chain);
  	wr(mali, js + JS_HEAD_NEXT_HI, (uint32_t)(chain >> 32));
-@@ -917,7 +1258,7 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+@@ -917,7 +1366,7 @@ mtk_mali_submit(uint64_t chain, bool fragment)
  	wr(mali, js + JS_CONFIG_NEXT, JS_CONFIG);
  	wr(mali, js + JS_COMMAND_NEXT, 1);
  	lck_mtx_unlock(&mali_lock);
@@ -2527,7 +2670,7 @@ index 8641f57..aa2f9e3 100644
  	lck_mtx_lock(&mali_lock);
  	if (!finished) {
  		raw = rd(mali, JOB_INT_RAWSTAT);
-@@ -928,19 +1269,22 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+@@ -928,21 +1377,26 @@ mtk_mali_submit(uint64_t chain, bool fragment)
  		last_failure.status = rd(mali, js + JS_STATUS);
  		last_failure.mmu = rd(mali, MMU_INT_RAWSTAT);
  		last_failure.fault = rd(mali, AS0 + AS_FAULTSTATUS);
@@ -2553,8 +2696,12 @@ index 8641f57..aa2f9e3 100644
 +		}
  		(void)wait_for(mali, SHADER_READY, shader_mask, shader_mask, 50);
  		as0_update(pt_top_phys, TRANSCFG_AARCH64_4K);
++		pt_dirty = false;
++		mali_drain_pending_free_locked();
  		wr(mali, MMU_INT_CLEAR, 0xffffffffu);
-@@ -960,7 +1304,7 @@ mtk_mali_submit(uint64_t chain, bool fragment)
+ 	}
+ 	wr(mali, JOB_INT_CLEAR, (1u << slot) | (1u << (slot + 16)));
+@@ -960,7 +1414,7 @@ mtk_mali_submit(uint64_t chain, bool fragment)
   * server waiting for the GPU at every one of them, the processor and the GPU taking turns (24
   * October, 11 to 17 ms a frame of the processor's).
   */
@@ -2563,7 +2710,7 @@ index 8641f57..aa2f9e3 100644
  static struct {
  	uint64_t chain, seq, queued;
  	bool fragment;
-@@ -1096,13 +1440,26 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
+@@ -1096,13 +1550,26 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
  	mali_up();
  	printf("mali: came up to step %u of 6\n", reached);
  	if (reached >= 6) {
@@ -2592,7 +2739,7 @@ index 8641f57..aa2f9e3 100644
  		lck_mtx_lock(&kept_lock);
  		for (uint32_t i = kept_next > KEPT_LINES ? kept_next - KEPT_LINES : 0; i < kept_next; i++) {
  			printf("kept: %s\n", kept_lines[i % KEPT_LINES]);
-@@ -1115,7 +1472,7 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
+@@ -1115,7 +1582,7 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
  		}
  		if (last_failure.count != 0) {
  			printf("mali: the last of %u unfinished: slot %u, chain at %#llx, interrupts %#x, slot status %#x, "
@@ -2601,7 +2748,7 @@ index 8641f57..aa2f9e3 100644
  			    last_failure.chain, last_failure.raw, last_failure.status, last_failure.mmu, last_failure.fault,
  			    last_failure.fault_address);
  			printf("mali: the GPU's tables at %#llx (ours at %#llx); for the fault's address: %#llx, %#llx, %#llx\n",
-@@ -1136,12 +1493,17 @@ mtk_mali_init(void)
+@@ -1136,12 +1603,17 @@ mtk_mali_init(void)
  	uint32_t on = 0;
  	thread_t thread;
  
@@ -3179,10 +3326,18 @@ index 4416986..9305bc0 100644
  
  #endif /* _SYS_MTK_EMMC_H_ */
 diff --git a/kernel/overlay/iokit/Kernel/HakiosMali.cpp b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
-index a4b83b2..3145a56 100644
+index a4b83b2..8d57faa 100644
 --- a/kernel/overlay/iokit/Kernel/HakiosMali.cpp
 +++ b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
-@@ -152,9 +152,11 @@ struct mali_buffer {
+@@ -38,6 +38,7 @@ bool mtk_mali_ready(void);
+ bool mtk_mali_parameter(uint32_t which, uint64_t * value);
+ uint64_t mtk_mali_address(uint64_t size);
+ bool mtk_mali_map(uint64_t gpu, uint64_t phys);
++bool mtk_mali_map_range(uint64_t gpu, uint64_t phys, uint64_t length);
+ void mtk_mali_mapped(void);
+ void mtk_mali_unmap(uint64_t gpu, uint64_t size);
+ void mtk_mali_tag(uint64_t address, uint32_t kind, uint32_t width, uint32_t height, uint32_t row_bytes,
+@@ -152,9 +153,11 @@ struct mali_buffer {
  	MiniIOSurface * surface;
  	uint64_t address, size;
  	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
@@ -3194,7 +3349,7 @@ index a4b83b2..3145a56 100644
  
  /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
  
-@@ -187,6 +189,7 @@ HakiosMaliStart(void)
+@@ -187,6 +190,7 @@ HakiosMaliStart(void)
  	HakiosMali * gpu;
  
  	gMaliLock = IOLockAlloc();
@@ -3202,7 +3357,7 @@ index a4b83b2..3145a56 100644
  	gpu = OSTypeAlloc(HakiosMali);
  	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
  		OSSafeReleaseNULL(gpu);
-@@ -210,13 +213,23 @@ HakiosMaliStart(void)
+@@ -210,13 +214,23 @@ HakiosMaliStart(void)
  bool
  MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
  {
@@ -3230,7 +3385,30 @@ index a4b83b2..3145a56 100644
  		return false;
  	}
  	return true;
-@@ -334,6 +347,7 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+@@ -313,12 +327,19 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+ 		return NULL;
+ 	}
+ 	b->address = mtk_mali_address(size);
+-	/* every 4 KB of it: the GPU's pages, a quarter of the kernel's 16 KB ones */
+-	for (uint64_t offset = 0; offset < size && mapped && b->address != 0; offset += 4096) {
++	/* map contiguous physical segments (16 KB+ per kernel page) in one batched range call */
++	for (uint64_t offset = 0; offset < size && mapped && b->address != 0; ) {
+ 		IOByteCount length = 0;
+ 		addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
++		uint64_t remain = size - offset;
++		uint64_t seg = (uint64_t) length;
+ 
+-		mapped = phys != 0 && mtk_mali_map(b->address + offset, phys);
++		if (seg > remain) {
++			seg = remain;
++		}
++		seg &= ~0xfffULL;
++		mapped = phys != 0 && seg != 0 && mtk_mali_map_range(b->address + offset, phys, seg);
++		offset += seg;
+ 	}
+ 	if (b->address == 0 || !mapped) {
+ 		if (b->address != 0) {
+@@ -334,10 +355,12 @@ HakiosMaliUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
  	}
  	OSIncrementAtomic((SInt32 *) &gMaliBuffers);
  	b->size = size;
@@ -3238,7 +3416,35 @@ index a4b83b2..3145a56 100644
  	return b;
  }
  
-@@ -409,6 +423,7 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
+-/* With the lock held. */
++/* With the lock held; releases gMaliLock around kernel wired-memory allocation so large BOs
++ * never stall kPanfrostSubmit / kPanfrostWaitBO on other threads. */
+ IOReturn
+ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
+ {
+@@ -348,15 +371,20 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
+ 	if (size == 0 || size > MALI_BUFFER_MAX) {
+ 		return kIOReturnBadArgument;
+ 	}
++	IOLockUnlock(gMaliLock);
+ 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+ 	    kIOMapWriteCombineCache, (vm_size_t) size, PAGE_SIZE);
+-	if (memory == NULL) {
++	IOLockLock(gMaliLock);
++	if (memory == NULL || fBuffers == NULL) {
++		OSSafeReleaseNULL(memory);
+ 		IOLog("HakiosMali: no memory for a buffer of %llu bytes\n", size);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	b = newBuffer(memory, 0, size, &request->handle);
+ 	if (b == NULL) {
++		IOLockUnlock(gMaliLock);
+ 		memory->release();
++		IOLockLock(gMaliLock);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	b->memory = memory;
+@@ -409,6 +437,7 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
  	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
  		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
  			b = &fBuffers[i];
@@ -3246,7 +3452,7 @@ index a4b83b2..3145a56 100644
  			request->handle = i + 1;
  			break;
  		}
-@@ -598,9 +613,15 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+@@ -598,9 +627,15 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
  			} else if (r.sseq.seq == ~0ull && surface->useCount[0] != 0 && (overDisplayed & 255) == 0) {
  				hakios_keep("HakiosMali: surfaces drawn into while the display holds them: %u", overDisplayed);
  			}
@@ -3264,7 +3470,7 @@ index a4b83b2..3145a56 100644
  		} else {
  			ret = kIOReturnNotFound;
  		}
-@@ -634,7 +655,22 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+@@ -634,7 +669,38 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
  	case kDrmGemClose:
  		b = buffer(r.close.handle);
  		if (b != NULL) {
@@ -3282,7 +3488,23 @@ index a4b83b2..3145a56 100644
 +					b = buffer(r.close.handle);
 +				}
 +				if (b != NULL && b->address == wait_addr) {
-+					freeBuffer(b);
++					if (b->refs > 1) {
++						b->refs--;
++					} else {
++						uint64_t unmap_addr = b->address;
++						uint64_t unmap_size = b->size;
++						IOMemoryDescriptor * mem = b->memory;
++						MiniIOSurface * surf = b->surface;
++
++						bzero(b, sizeof(*b));
++						IOLockUnlock(gMaliLock);
++						mtk_mali_unmap(unmap_addr, unmap_size);
++						mem->release();
++						if (surf != NULL) {
++							MiniIOSurfaceDrop(surf);
++						}
++						IOLockLock(gMaliLock);
++					}
 +				}
 +			}
  		} else {
@@ -4298,9 +4520,20 @@ index 873d0d4..384887d 100644
  	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
  }
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp b/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
-index 21d1ed4..e8a9d11 100644
+index 21d1ed4..7364433 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
 +++ b/kernel/overlay/iokit/Kernel/MiniIOSurface.cpp
+@@ -137,8 +137,8 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
+  * this ran beside it), or a moment later by a thread of this file's if no frames are going
+  * out, or by whoever asks for the memory if that comes first.
+  */
+-#define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
+-#define SURFACE_KEPT            4
++#define SURFACE_KEEP_FROM       (512u << 10)    /* bytes: cache medium/large widgets (0.5-5 MB) + full-screen FBs */
++#define SURFACE_KEPT            12
+ #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
+ 
+ static struct {
 @@ -379,6 +379,7 @@ defaultBytesPerElement(uint32_t format)
  	case FOURCC('y', 'u', 'v', 'f'):
  	case FOURCC('L', '0', '1', '6'):
