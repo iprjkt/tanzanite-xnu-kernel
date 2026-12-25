@@ -19,6 +19,7 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_ufs.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_ufs.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_ufs.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_audio.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_audio.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_audio.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_torch.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_torch.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_torch.c"
+[ -f "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_haptic.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c"
 [ -f "$ROOT/userland/com.hakios.dropbear.plist" ] && cp -f "$ROOT/userland/com.hakios.dropbear.plist" "$UPSTREAM/userland/com.hakios.dropbear.plist"
 [ -f "$ROOT/tools/mk-dropbear.sh" ] && cp -f "$ROOT/tools/mk-dropbear.sh" "$UPSTREAM/tools/mk-dropbear.sh" && chmod +x "$UPSTREAM/tools/mk-dropbear.sh"
