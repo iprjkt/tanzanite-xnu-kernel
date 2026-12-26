@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UPSTREAM="${UPSTREAM:-$ROOT/xnu-kernel-mtk-helio}"
 PATCH="$ROOT/patches/0001-mt6789-header-v4-and-0x40000000-loader.patch"
 
-mkdir -p "$ROOT/soc" "$ROOT/devices/tanzanite" "$ROOT/loader" "$ROOT/kernel/overlay/bsd/dev" "$ROOT/userland" "$ROOT/tools" "$ROOT/patches"
+mkdir -p "$ROOT/soc" "$ROOT/devices/tanzanite" "$ROOT/loader" "$ROOT/kernel/overlay/bsd/dev" "$ROOT/userland/src" "$ROOT/tools" "$ROOT/patches"
 cp -f "$UPSTREAM/soc/mt6789.toml" "$ROOT/soc/mt6789.toml"
 cp -f "$UPSTREAM/devices/tanzanite/board.toml" "$ROOT/devices/tanzanite/board.toml"
 cp -f "$UPSTREAM/loader/ufs.h" "$ROOT/loader/ufs.h"
@@ -19,6 +19,8 @@ cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c" "$ROOT/kernel/overlay/b
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c" "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c"
 [ -f "$UPSTREAM/userland/com.hakios.dropbear.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.dropbear.plist" "$ROOT/userland/com.hakios.dropbear.plist"
 [ -f "$UPSTREAM/userland/com.hakios.jbprep.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.jbprep.plist" "$ROOT/userland/com.hakios.jbprep.plist"
+[ -f "$UPSTREAM/userland/HakiosFreePlace.plist" ] && cp -f "$UPSTREAM/userland/HakiosFreePlace.plist" "$ROOT/userland/HakiosFreePlace.plist"
+[ -f "$UPSTREAM/userland/src/tweak_freeplace.m" ] && cp -f "$UPSTREAM/userland/src/tweak_freeplace.m" "$ROOT/userland/src/tweak_freeplace.m"
 [ -f "$UPSTREAM/tools/mk-dropbear.sh" ] && cp -f "$UPSTREAM/tools/mk-dropbear.sh" "$ROOT/tools/mk-dropbear.sh"
 git -C "$UPSTREAM" diff > "$PATCH"
 

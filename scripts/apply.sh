@@ -11,7 +11,7 @@ if [ ! -d "$UPSTREAM/.git" ]; then
     exit 1
 fi
 
-mkdir -p "$UPSTREAM/soc" "$UPSTREAM/devices/tanzanite" "$UPSTREAM/loader" "$UPSTREAM/kernel/overlay/bsd/dev" "$UPSTREAM/userland" "$UPSTREAM/tools"
+mkdir -p "$UPSTREAM/soc" "$UPSTREAM/devices/tanzanite" "$UPSTREAM/loader" "$UPSTREAM/kernel/overlay/bsd/dev" "$UPSTREAM/userland/src" "$UPSTREAM/tools"
 cp -f "$ROOT/soc/mt6789.toml" "$UPSTREAM/soc/mt6789.toml"
 cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.toml"
 [ -f "$ROOT/loader/ufs.h" ] && cp -f "$ROOT/loader/ufs.h" "$UPSTREAM/loader/ufs.h"
@@ -24,6 +24,8 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c"
 [ -f "$ROOT/userland/com.hakios.dropbear.plist" ] && cp -f "$ROOT/userland/com.hakios.dropbear.plist" "$UPSTREAM/userland/com.hakios.dropbear.plist"
 [ -f "$ROOT/userland/com.hakios.jbprep.plist" ] && cp -f "$ROOT/userland/com.hakios.jbprep.plist" "$UPSTREAM/userland/com.hakios.jbprep.plist"
+[ -f "$ROOT/userland/HakiosFreePlace.plist" ] && cp -f "$ROOT/userland/HakiosFreePlace.plist" "$UPSTREAM/userland/HakiosFreePlace.plist"
+[ -f "$ROOT/userland/src/tweak_freeplace.m" ] && cp -f "$ROOT/userland/src/tweak_freeplace.m" "$UPSTREAM/userland/src/tweak_freeplace.m"
 [ -f "$ROOT/tools/mk-dropbear.sh" ] && cp -f "$ROOT/tools/mk-dropbear.sh" "$UPSTREAM/tools/mk-dropbear.sh" && chmod +x "$UPSTREAM/tools/mk-dropbear.sh"
 
 for p in "$ROOT"/patches/*.patch; do

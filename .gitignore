@@ -25,3 +25,5 @@ fw-*/
 .agents/
 __pycache__/
 *.pyc
+/docs/superpowers
+/.superpowers/
