@@ -7785,7 +7785,7 @@ index 645b859..1216cd2 100644
  	test_writable();
  	test_memory();
 diff --git a/userland/src/inject.c b/userland/src/inject.c
-index 3c667b7..aa3ada2 100644
+index 3c667b7..c176378 100644
 --- a/userland/src/inject.c
 +++ b/userland/src/inject.c
 @@ -35,6 +35,7 @@
@@ -7796,7 +7796,31 @@ index 3c667b7..aa3ada2 100644
  #include <mach/mach.h>
  #include <mach/mach_time.h>
  #include <notify.h>
-@@ -2933,6 +2934,15 @@ preferences_log_watched(const char *format, const uint8_t *buf, uint32_t size)
+@@ -284,6 +285,15 @@ say_the_fault(int signal_number, siginfo_t *info, void *context_in)
+ 	}
+ 	say("hakios: signal %d at %p, pc %#lx, lr %#lx, called from%s (unslid)\n", signal_number,
+ 	    info != NULL ? info->si_addr : NULL, pc - slide, lr - slide, frames);
++	{
++		FILE *fp = fopen("/tmp/hakios_faults.log", "a");
++		if (fp != NULL) {
++			fprintf(fp, "SIGNAL %d in %s[%d] at %p pc=%#lx lr=%#lx frames=%s\n",
++			    signal_number, getprogname() ? getprogname() : "?", getpid(),
++			    info != NULL ? info->si_addr : NULL, pc - slide, lr - slide, frames);
++			fclose(fp);
++		}
++	}
+ 	signal(signal_number, SIG_DFL);
+ 	raise(signal_number);
+ }
+@@ -300,6 +310,7 @@ watch_for_faults(void)
+ 	sigaction(SIGBUS, &action, NULL);
+ 	sigaction(SIGILL, &action, NULL);
+ 	sigaction(SIGTRAP, &action, NULL);
++	sigaction(SIGABRT, &action, NULL);
+ }
+ 
+ /*
+@@ -2933,6 +2944,15 @@ preferences_log_watched(const char *format, const uint8_t *buf, uint32_t size)
  		snprintf(line, sizeof(line), "hakios: Preferences log: %.220s%s", format, text);
  		(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strnlen(line, sizeof(line)));
  	}
@@ -7812,7 +7836,7 @@ index 3c667b7..aa3ada2 100644
  }
  
  #define OS_LOG_WATCHED(name, how)                                                                              \
-@@ -3060,6 +3070,265 @@ bluetool_serves(void)
+@@ -3060,6 +3080,265 @@ bluetool_serves(void)
  	dispatch_main();
  }
  
@@ -8078,7 +8102,7 @@ index 3c667b7..aa3ada2 100644
  __attribute__((constructor))
  static void
  hakios_init(void)
-@@ -3138,16 +3407,58 @@ hakios_init(void)
+@@ -3138,16 +3417,58 @@ hakios_init(void)
  		(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strnlen(line, sizeof(line)));
  	} else if (strcmp(name, "Preferences") == 0) {
  		in_preferences = true;           /* Settings: its XPC to bluetoothd is said (Bluetooth pane, run 732) */
@@ -8240,7 +8264,7 @@ index 4a8937b..1560399 100644
  	say_kept(line);
  	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
-index ed0d12f..58c15ec 100644
+index ed0d12f..7115ade 100644
 --- a/userland/src/inject_sb.c
 +++ b/userland/src/inject_sb.c
 @@ -38,6 +38,8 @@
@@ -8628,7 +8652,7 @@ index ed0d12f..58c15ec 100644
  static Class (*original_provider_for_screen)(id self, SEL selector, id screen, id info);
  
  static Class
-@@ -881,18 +1207,536 @@ provider_for_screen(id self, SEL selector, id screen, id info)
+@@ -881,158 +1207,676 @@ provider_for_screen(id self, SEL selector, id screen, id info)
  {
  	static int said;
  	Class answer = original_provider_for_screen(self, selector, screen, info);
@@ -8661,9 +8685,13 @@ index ed0d12f..58c15ec 100644
 +
 +static void (*orig_sb_ui_layout)(id self, SEL selector);
 +
-+static void
+ static void
+-status_bar_provider(void)
 +hakios_sb_ui_layout(id self, SEL selector)
-+{
+ {
+-	static const char *owners[] = { "_UIStatusBarVisualProvider_iOS", "_UIStatusBarVisualProvider_Phone",
+-		"_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider" };
+-	SEL selector = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
 +	if (orig_sb_ui_layout) {
 +		orig_sb_ui_layout(self, selector);
 +	}
@@ -8681,10 +8709,19 @@ index ed0d12f..58c15ec 100644
 +		SEND1(void, fg, "setFrame:", sb_rect_t, f);
 +	}
 +}
-+
+ 
+-	for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); i++) {
+-		Class cls = objc_getClass(owners[i]);
+-		Method method = cls ? class_getClassMethod(cls, selector) : NULL;
 +typedef struct { double top, left, bottom, right; } sb_insets_t;
 +static sb_insets_t (*orig_portrait_layout_insets)(id self, SEL selector);
-+
+ 
+-		if (method != NULL) {
+-			original_provider_for_screen = (Class (*)(id, SEL, id, id))method_setImplementation(method,
+-			    (IMP)provider_for_screen);
+-			keep_line("hakios: status bar: +[%s visualProviderSubclassForScreen:visualProviderInfo:] replaced", owners[i]);
+-			return;
+-		}
 +static sb_insets_t
 +hakios_portrait_layout_insets(id self, SEL selector)
 +{
@@ -8694,11 +8731,20 @@ index ed0d12f..58c15ec 100644
 +
 +	if (rows >= 5 && cols == 4 && insets.top < 68.0) {
 +		insets.top = 74.0;
-+	}
+ 	}
+-	keep_line("hakios: status bar: no class answers visualProviderSubclassForScreen:visualProviderInfo:");
 +	return insets;
-+}
-+
-+/*
+ }
+ 
+ /*
+- * The wallpaper, where PosterBoard cannot draw it. On this system release the wallpaper is a poster that
+- * PosterBoard's extensions draw live and SpringBoard hosts; on a phone without Metal for the window
+- * server (the first phone: CollectionsPoster runs, nothing of it reaches the screen) the space behind
+- * the icons stays black. /hakios/share/wallpaper.jpg -- this system release's wallpaper drawn on a Mac by
+- * tools/render-ca-wallpaper.m from the very .ca packages the phone has -- is put there instead:
+- * into the layer of every window whose class says Wallpaper, or, where there is none, as the
+- * bottom layer of the home screen's window. Said once (and kept, kern.hakios.say) which it was.
+- * Boot-arg sb_wallpaper=0: not at all.
 + * Task 3: Live Wallpaper Snapshot Bridge for PaperBoardUI.
 + * PosterBoard renders the wallpaper live in another process without baking a file for
 + * PaperBoardUI, causing PaperBoardUI to hand back a flat (179, 77, 179) purple placeholder.
@@ -8706,20 +8752,30 @@ index ed0d12f..58c15ec 100644
 + * active PosterBoard/wallpaper IOSurface so PaperBoardUI averageColorForVariant: and
 + * legibility/tint queries reflect the real live wallpaper instead of purple.
 + * Boot-arg live_wp_snap=0 disables this bridge.
-+ */
+  */
+-#define HAKIOS_WALLPAPER "/hakios/share/wallpaper.jpg"
 +static pthread_mutex_t wp_snap_lock = PTHREAD_MUTEX_INITIALIZER;
 +static int wp_snap_valid;
 +static double wp_avg_r = 0.20, wp_avg_g = 0.50, wp_avg_b = 0.78;
 +static id (*orig_sb_wp_avg_color)(id self, SEL selector, long variant);
 +static id (*orig_pb_wp_avg_color)(id self, SEL selector);
 +static void (*orig_sb_wp_poster_update)(id self, SEL selector, id lock_cfg, id home_cfg);
-+
+ 
+-static void
+-keep_line(const char *format, ...)
 +static int
 +sample_bgra_iosurface(void *s, int (*fn_lock)(void *, uint32_t, uint32_t *),
 +    int (*fn_unlock)(void *, uint32_t, uint32_t *), void *(*fn_base)(void *),
 +    size_t (*fn_w)(void *), size_t (*fn_h)(void *), size_t (*fn_bpr)(void *),
 +    uint32_t (*fn_fmt)(void *), size_t (*fn_alloc)(void *), double *out_r, double *out_g, double *out_b)
-+{
+ {
+-	char line[200] = "!";
+-	va_list ap;
+-
+-	va_start(ap, format);
+-	vsnprintf(line + 1, sizeof(line) - 1, format, ap);
+-	va_end(ap);
+-	sysctlbyname("kern.hakios.say", NULL, NULL, line, strlen(line));
 +	size_t w = fn_w(s), h = fn_h(s), bpr = fn_bpr(s), alloc = fn_alloc ? fn_alloc(s) : 0;
 +	uint32_t fmt = fn_fmt(s);
 +	if (fmt != 0x42475241u || w < 1000 || h < 2000 || bpr < w * 4 || (alloc != 0 && alloc < h * bpr)) {
@@ -8750,11 +8806,22 @@ index ed0d12f..58c15ec 100644
 +		return 1;
 +	}
 +	return 0;
-+}
-+
-+static void
+ }
+ 
+ static void
+-put_wallpaper(int attempt)
 +sample_live_wallpaper_color(void)
-+{
+ {
+-	static id image;
+-	static int done;
+-	Class window = objc_getClass("UIWindow");
+-	SEL all = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+-	id windows;
+-	id cg;
+-	long count;
+-	int put = 0;
+-
+-	if (done) {
 +	typedef void *IOSurfaceRef_t;
 +	typedef IOSurfaceRef_t (*lookup_fn)(uint32_t);
 +	typedef int (*lock_fn)(IOSurfaceRef_t, uint32_t, uint32_t *);
@@ -8765,8 +8832,14 @@ index ed0d12f..58c15ec 100644
 +
 +	void *iosurf = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
 +	if (!iosurf) {
-+		return;
-+	}
+ 		return;
+ 	}
+-	if (image == NULL) {
+-		id path = (id)CFStringCreateWithCString(NULL, HAKIOS_WALLPAPER, kCFStringEncodingUTF8);
+-
+-		image = SEND1(id, objc_getClass("UIImage"), "imageWithContentsOfFile:", id, path);
+-		if (image != NULL) {
+-			SEND(id, image, "retain");
 +	lookup_fn fn_lookup = (lookup_fn)dlsym(iosurf, "IOSurfaceLookup");
 +	lock_fn fn_lock = (lock_fn)dlsym(iosurf, "IOSurfaceLock");
 +	unlock_fn fn_unlock = (unlock_fn)dlsym(iosurf, "IOSurfaceUnlock");
@@ -8785,7 +8858,10 @@ index ed0d12f..58c15ec 100644
 +		IOSurfaceRef_t s = fn_lookup(id_num);
 +		if (!s) {
 +			continue;
-+		}
+ 		}
+-		if (image == NULL) {
+-			keep_line("hakios: wallpaper: %s does not load", HAKIOS_WALLPAPER);
+-			done = 1;
 +		double r = 0, g = 0, b = 0;
 +		int ok = sample_bgra_iosurface(s, fn_lock, fn_unlock, fn_base, fn_w, fn_h, fn_bpr, fn_fmt, fn_alloc, &r, &g, &b);
 +		CFRelease(s);
@@ -8798,17 +8874,46 @@ index ed0d12f..58c15ec 100644
 +			pthread_mutex_unlock(&wp_snap_lock);
 +			say("hakios: wallpaper snapshot: sampled surface %u avg RGB=(%.2f, %.2f, %.2f)\n",
 +			    id_num, r, g, b);
-+			return;
-+		}
-+	}
+ 			return;
+ 		}
+ 	}
+-	cg = SEND(id, image, "CGImage");
+-	windows = window && class_getClassMethod(window, all) ? ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(window, all, 1, 0) : NULL;
+-	count = windows ? SEND(long, windows, "count") : 0;
+-	for (long i = 0; i < count; i++) {
+-		id w = SEND1(id, windows, "objectAtIndex:", long, i);
+-		const char *name = object_getClassName(w);
+-
+-		if (strstr(name, "Wallpaper") != NULL) {
+-			/*
+-			 * As a layer of its own ON TOP of everything in the window: the window is all
+-			 * wallpaper, and what PosterBoard would have drawn into it is hosted by a layer of
+-			 * its own that stays black here and covered the window's contents.
+-			 */
+-			id root = SEND(id, w, "layer");
+-			id layer = SEND(id, objc_getClass("CALayer"), "layer");
+-			struct { double x, y, w, h; } bounds = ((typeof(bounds) (*)(id, SEL))objc_msgSend)(root, sel_registerName("bounds"));
+-			id sublayers = SEND(id, root, "sublayers");
 +}
-+
+ 
+-			((void (*)(id, SEL, typeof(bounds)))objc_msgSend)(layer, sel_registerName("setFrame:"), bounds);
+-			SEND1(void, layer, "setContents:", id, cg);
+-			SEND1(void, layer, "setContentsGravity:", id, (id)CFSTR("resizeAspectFill"));
+-			SEND1(void, root, "addSublayer:", id, layer);
+-			keep_line("hakios: wallpaper: on top in window %s, level %g, %s, alpha %g, %ld layers under it, %gx%g", name,
+-			    SEND(double, w, "windowLevel"), SEND(BOOL, w, "isHidden") ? "HIDDEN" : "shown", SEND(double, w, "alpha"),
+-			    sublayers ? SEND(long, sublayers, "count") : 0L, bounds.w, bounds.h);
+-			put++;
+-		}
 +static int
 +is_purple_placeholder_color(id color)
 +{
 +	if (color == NULL) {
 +		return 1;
-+	}
+ 	}
+-	for (long i = 0; put == 0 && i < count; i++) {
+-		id w = SEND1(id, windows, "objectAtIndex:", long, i);
+-		const char *name = object_getClassName(w);
 +	double r = 0, g = 0, b = 0, a = 0;
 +	SEL sel = sel_registerName("getRed:green:blue:alpha:");
 +	if (!class_respondsToSelector(object_getClass(color), sel)) {
@@ -8820,7 +8925,11 @@ index ed0d12f..58c15ec 100644
 +	}
 +	return (r > 0.65 && r < 0.76 && g > 0.25 && g < 0.36 && b > 0.65 && b < 0.76);
 +}
-+
+ 
+-		if (strstr(name, "HomeScreen") != NULL) {
+-			id root = SEND(id, w, "layer");
+-			id layer = SEND(id, objc_getClass("CALayer"), "layer");
+-			struct { double x, y, w, h; } bounds = ((typeof(bounds) (*)(id, SEL))objc_msgSend)(root, sel_registerName("bounds"));
 +static id
 +hakios_live_wp_uicolor(void)
 +{
@@ -8838,7 +8947,14 @@ index ed0d12f..58c15ec 100644
 +	return ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(
 +	    (id)uic, sel_registerName("colorWithRed:green:blue:alpha:"), r, g, b, 1.0);
 +}
-+
+ 
+-			((void (*)(id, SEL, typeof(bounds)))objc_msgSend)(layer, sel_registerName("setFrame:"), bounds);
+-			SEND1(void, layer, "setContents:", id, cg);
+-			SEND1(void, layer, "setContentsGravity:", id, (id)CFSTR("resizeAspectFill"));
+-			SEND1(void, layer, "setZPosition:", double, -1000.0);
+-			((void (*)(id, SEL, id, unsigned))objc_msgSend)(root, sel_registerName("insertSublayer:atIndex:"), layer, 0);
+-			keep_line("hakios: wallpaper: no wallpaper window; under window %s, %gx%g", name, bounds.w, bounds.h);
+-			put++;
 +static id
 +hakios_sb_wp_avg_color(id self, SEL selector, long variant)
 +{
@@ -8853,8 +8969,13 @@ index ed0d12f..58c15ec 100644
 +		id live = hakios_live_wp_uicolor();
 +		if (live != NULL) {
 +			return live;
-+		}
-+	}
+ 		}
+ 	}
+-	if (put != 0 || attempt >= 6) {
+-		if (put == 0) {
+-			for (long i = 0; i < count; i++) {
+-				keep_line("hakios: wallpaper: none put; window %s", object_getClassName(SEND1(id, windows, "objectAtIndex:", long, i)));
+-			}
 +	return orig;
 +}
 +
@@ -8872,8 +8993,12 @@ index ed0d12f..58c15ec 100644
 +		id live = hakios_live_wp_uicolor();
 +		if (live != NULL) {
 +			return live;
-+		}
-+	}
+ 		}
+-		done = 1;
+-		return;
+ 	}
+-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+-		put_wallpaper(attempt + 1);
 +	return orig;
 +}
 +
@@ -8885,9 +9010,16 @@ index ed0d12f..58c15ec 100644
 +	}
 +	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 +		sample_live_wallpaper_color();
-+	});
-+}
-+
+ 	});
+ }
+ 
+-/*
+- * The switcher of running applications, on the notification com.hakios.switcher (rwtouch notify).
+- * A drag up from the bottom edge is the way to it on a phone, but the touches a script puts in do
+- * not reach the system's system gestures -- nothing comes of such a drag, not even going home -- and two
+- * presses of the home button only go home (there is no home button on a phone of this shape, and
+- * what is sent as one goes home and no more). SpringBoard opens it itself for anything that is
+- * not a gesture (a hardware keyboard, accessibility): SBMainSwitcherControllerCoordinator, which
 +static void
 +install_paperboard_wallpaper_snapshot(void)
 +{
@@ -9166,14 +9298,155 @@ index ed0d12f..58c15ec 100644
 +	}
 +}
 +
- static void
- status_bar_provider(void)
- {
-@@ -1186,6 +2030,156 @@ load_tweaks(void)
- 	(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strlen(line));     /* (kept whole for the host) */
++static void
++status_bar_provider(void)
++{
++	static const char *owners[] = { "_UIStatusBarVisualProvider_iOS", "_UIStatusBarVisualProvider_Phone",
++		"_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider" };
++	SEL selector = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
++
++	for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); i++) {
++		Class cls = objc_getClass(owners[i]);
++		Method method = cls ? class_getClassMethod(cls, selector) : NULL;
++
++		if (method != NULL) {
++			original_provider_for_screen = (Class (*)(id, SEL, id, id))method_setImplementation(method,
++			    (IMP)provider_for_screen);
++			keep_line("hakios: status bar: +[%s visualProviderSubclassForScreen:visualProviderInfo:] replaced", owners[i]);
++			return;
++		}
++	}
++	keep_line("hakios: status bar: no class answers visualProviderSubclassForScreen:visualProviderInfo:");
++}
++
++/*
++ * The wallpaper, where PosterBoard cannot draw it. On this system release the wallpaper is a poster that
++ * PosterBoard's extensions draw live and SpringBoard hosts; on a phone without Metal for the window
++ * server (the first phone: CollectionsPoster runs, nothing of it reaches the screen) the space behind
++ * the icons stays black. /hakios/share/wallpaper.jpg -- this system release's wallpaper drawn on a Mac by
++ * tools/render-ca-wallpaper.m from the very .ca packages the phone has -- is put there instead:
++ * into the layer of every window whose class says Wallpaper, or, where there is none, as the
++ * bottom layer of the home screen's window. Said once (and kept, kern.hakios.say) which it was.
++ * Boot-arg sb_wallpaper=0: not at all.
++ */
++#define HAKIOS_WALLPAPER "/hakios/share/wallpaper.jpg"
++
++static void
++keep_line(const char *format, ...)
++{
++	char line[200] = "!";
++	va_list ap;
++
++	va_start(ap, format);
++	vsnprintf(line + 1, sizeof(line) - 1, format, ap);
++	va_end(ap);
++	sysctlbyname("kern.hakios.say", NULL, NULL, line, strlen(line));
++}
++
++static void
++put_wallpaper(int attempt)
++{
++	static id image;
++	static int done;
++	Class window = objc_getClass("UIWindow");
++	SEL all = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
++	id windows;
++	id cg;
++	long count;
++	int put = 0;
++
++	if (done) {
++		return;
++	}
++	if (image == NULL) {
++		id path = (id)CFStringCreateWithCString(NULL, HAKIOS_WALLPAPER, kCFStringEncodingUTF8);
++
++		image = SEND1(id, objc_getClass("UIImage"), "imageWithContentsOfFile:", id, path);
++		if (image != NULL) {
++			SEND(id, image, "retain");
++		}
++		if (image == NULL) {
++			keep_line("hakios: wallpaper: %s does not load", HAKIOS_WALLPAPER);
++			done = 1;
++			return;
++		}
++	}
++	cg = SEND(id, image, "CGImage");
++	windows = window && class_getClassMethod(window, all) ? ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(window, all, 1, 0) : NULL;
++	count = windows ? SEND(long, windows, "count") : 0;
++	for (long i = 0; i < count; i++) {
++		id w = SEND1(id, windows, "objectAtIndex:", long, i);
++		const char *name = object_getClassName(w);
++
++		if (strstr(name, "Wallpaper") != NULL) {
++			/*
++			 * As a layer of its own ON TOP of everything in the window: the window is all
++			 * wallpaper, and what PosterBoard would have drawn into it is hosted by a layer of
++			 * its own that stays black here and covered the window's contents.
++			 */
++			id root = SEND(id, w, "layer");
++			id layer = SEND(id, objc_getClass("CALayer"), "layer");
++			struct { double x, y, w, h; } bounds = ((typeof(bounds) (*)(id, SEL))objc_msgSend)(root, sel_registerName("bounds"));
++			id sublayers = SEND(id, root, "sublayers");
++
++			((void (*)(id, SEL, typeof(bounds)))objc_msgSend)(layer, sel_registerName("setFrame:"), bounds);
++			SEND1(void, layer, "setContents:", id, cg);
++			SEND1(void, layer, "setContentsGravity:", id, (id)CFSTR("resizeAspectFill"));
++			SEND1(void, root, "addSublayer:", id, layer);
++			keep_line("hakios: wallpaper: on top in window %s, level %g, %s, alpha %g, %ld layers under it, %gx%g", name,
++			    SEND(double, w, "windowLevel"), SEND(BOOL, w, "isHidden") ? "HIDDEN" : "shown", SEND(double, w, "alpha"),
++			    sublayers ? SEND(long, sublayers, "count") : 0L, bounds.w, bounds.h);
++			put++;
++		}
++	}
++	for (long i = 0; put == 0 && i < count; i++) {
++		id w = SEND1(id, windows, "objectAtIndex:", long, i);
++		const char *name = object_getClassName(w);
++
++		if (strstr(name, "HomeScreen") != NULL) {
++			id root = SEND(id, w, "layer");
++			id layer = SEND(id, objc_getClass("CALayer"), "layer");
++			struct { double x, y, w, h; } bounds = ((typeof(bounds) (*)(id, SEL))objc_msgSend)(root, sel_registerName("bounds"));
++
++			((void (*)(id, SEL, typeof(bounds)))objc_msgSend)(layer, sel_registerName("setFrame:"), bounds);
++			SEND1(void, layer, "setContents:", id, cg);
++			SEND1(void, layer, "setContentsGravity:", id, (id)CFSTR("resizeAspectFill"));
++			SEND1(void, layer, "setZPosition:", double, -1000.0);
++			((void (*)(id, SEL, id, unsigned))objc_msgSend)(root, sel_registerName("insertSublayer:atIndex:"), layer, 0);
++			keep_line("hakios: wallpaper: no wallpaper window; under window %s, %gx%g", name, bounds.w, bounds.h);
++			put++;
++		}
++	}
++	if (put != 0 || attempt >= 6) {
++		if (put == 0) {
++			for (long i = 0; i < count; i++) {
++				keep_line("hakios: wallpaper: none put; window %s", object_getClassName(SEND1(id, windows, "objectAtIndex:", long, i)));
++			}
++		}
++		done = 1;
++		return;
++	}
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++		put_wallpaper(attempt + 1);
++	});
++}
++
++/*
++ * The switcher of running applications, on the notification com.hakios.switcher (rwtouch notify).
++ * A drag up from the bottom edge is the way to it on a phone, but the touches a script puts in do
++ * not reach the system's system gestures -- nothing comes of such a drag, not even going home -- and two
++ * presses of the home button only go home (there is no home button on a phone of this shape, and
++ * what is sent as one goes home and no more). SpringBoard opens it itself for anything that is
++ * not a gesture (a hardware keyboard, accessibility): SBMainSwitcherControllerCoordinator, which
+  * is one for the whole program, takes "activate the main switcher not interactively, from this
+  * source". The source is an analytics label; zero is "none", which is what the ones that have no
+  * gesture behind them pass.
+@@ -1187,8 +2031,158 @@ load_tweaks(void)
  }
  
-+/*
+ /*
+- * Where SpringBoard dies, when it does: the program counter, the link register and the return
+- * addresses up the frame-pointer chain, all unslid, so that a crash in the shared cache can be
 + * Palette18's P18IconRenderer calls MTLCreateSystemDefaultDevice() to create a CIContext for
 + * rendering Dark and Tinted Home Screen icons. HakiosMetalDevice intentionally returns nil to
 + * SpringBoard globally so SiriUIActivation (MPSImage) never aborts at MPSKernel.mm:95.
@@ -9323,9 +9596,12 @@ index ed0d12f..58c15ec 100644
 +	}
 +}
 +
- /*
-  * Where SpringBoard dies, when it does: the program counter, the link register and the return
-  * addresses up the frame-pointer chain, all unslid, so that a crash in the shared cache can be
++/*
++ * Where SpringBoard dies, when it does: the program counter, the link register and the return
++ * addresses up the frame-pointer chain, all unslid, so that a crash in the shared cache can be
+  * named from the cache itself. The same as src/inject.c does for the window server, with the
+  * traps a Swift or C++ check raises as well; then the signal is let through as before.
+  */
 @@ -1218,6 +2212,15 @@ say_the_fault(int signal_number, siginfo_t *info, void *context_in)
  	}
  	say("hakios: SpringBoard: signal %d at %p, pc %#lx, lr %#lx, called from%s (unslid)\n", signal_number,
@@ -9443,7 +9719,7 @@ index ed0d12f..58c15ec 100644
  /*
   * Camera.app has no icon on the home screen (run 577): SpringBoard's icon model shows an icon whose app has a tag (SBAppTags: "still-camera") only when
   * the tag is in its visible tags, which come from MobileGestalt's answers (venice, arkit, any-telephony, ...), and "still-camera" is not there: this
-@@ -1606,13 +2663,271 @@ show_camera_icon(unsigned seconds)
+@@ -1606,13 +2663,921 @@ show_camera_icon(unsigned seconds)
  	});
  }
  
@@ -9640,6 +9916,655 @@ index ed0d12f..58c15ec 100644
 +	}
 +}
 +
++static int pi_mps_hooked;
++static int pf_archiver_hooked;
++static int pi_dyld_registered;
++
++extern void *objc_autoreleasePoolPush(void);
++extern void objc_autoreleasePoolPop(void *pool);
++extern id objc_autorelease(id obj);
++
++typedef struct { double width, height; } pf_size_t;
++typedef struct { double x, y; } pf_point_t;
++typedef struct { pf_point_t origin; pf_size_t size; } pf_rect_t;
++
++static struct {
++	int loaded;
++	size_t (*cg_w)(void *);
++	size_t (*cg_h)(void *);
++	uint32_t (*cg_alpha)(void *);
++	void *(*cg_cs_name)(CFStringRef);
++	void *(*cg_cs_rgb)(void);
++	void (*cg_cs_rel)(void *);
++	void *(*cg_dp_data)(void *, const void *, size_t, void (*)(void *, const void *, size_t));
++	void (*cg_dp_rel)(void *);
++	void *(*cg_img_create)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, bool, int);
++	void (*cg_img_rel)(void *);
++	void *(*cg_ctx_create)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
++	void (*cg_ctx_draw)(void *, pf_rect_t, void *);
++	void (*cg_ctx_rel)(void *);
++	void *(*iio_dst_url)(CFURLRef, CFStringRef, size_t, CFDictionaryRef);
++	void (*iio_dst_add)(void *, void *, CFDictionaryRef);
++	bool (*iio_dst_fin)(void *);
++	void *(*iio_src_url)(CFURLRef, CFDictionaryRef);
++	void *(*iio_src_img)(void *, size_t, CFDictionaryRef);
++	uint32_t (*cv_fmt)(void *);
++	size_t (*cv_w)(void *);
++	size_t (*cv_h)(void *);
++	size_t (*cv_bpr)(void *);
++	void *(*cv_base)(void *);
++	size_t (*cv_planes)(void *);
++	size_t (*cv_pw)(void *, size_t);
++	size_t (*cv_ph)(void *, size_t);
++	size_t (*cv_pbpr)(void *, size_t);
++	void *(*cv_pbase)(void *, size_t);
++	int (*cv_lock)(void *, uint64_t);
++	int (*cv_unlock)(void *, uint64_t);
++	int (*cv_create)(CFAllocatorRef, size_t, size_t, uint32_t, CFDictionaryRef, void **);
++	void (*cv_rel)(void *);
++	void (*cv_attach)(void *, CFStringRef, CFTypeRef, uint32_t);
++	CFStringRef k_srgb;
++	CFStringRef k_quality;
++	CFStringRef k_iosurface;
++	CFStringRef k_cgcs;
++} pf_sym;
++
++static int
++pf_load_syms(void)
++{
++	if (pf_sym.loaded) {
++		return pf_sym.loaded > 0;
++	}
++	void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
++	void *iio = dlopen("/System/Library/Frameworks/ImageIO.framework/ImageIO", RTLD_LAZY);
++	void *cv = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
++	if (cg == NULL || iio == NULL || cv == NULL) {
++		pf_sym.loaded = -1;
++		return 0;
++	}
++	pf_sym.cg_w = dlsym(cg, "CGImageGetWidth");
++	pf_sym.cg_h = dlsym(cg, "CGImageGetHeight");
++	pf_sym.cg_alpha = dlsym(cg, "CGImageGetAlphaInfo");
++	pf_sym.cg_cs_name = dlsym(cg, "CGColorSpaceCreateWithName");
++	pf_sym.cg_cs_rgb = dlsym(cg, "CGColorSpaceCreateDeviceRGB");
++	pf_sym.cg_cs_rel = dlsym(cg, "CGColorSpaceRelease");
++	pf_sym.cg_dp_data = dlsym(cg, "CGDataProviderCreateWithData");
++	pf_sym.cg_dp_rel = dlsym(cg, "CGDataProviderRelease");
++	pf_sym.cg_img_create = dlsym(cg, "CGImageCreate");
++	pf_sym.cg_img_rel = dlsym(cg, "CGImageRelease");
++	pf_sym.cg_ctx_create = dlsym(cg, "CGBitmapContextCreate");
++	pf_sym.cg_ctx_draw = dlsym(cg, "CGContextDrawImage");
++	pf_sym.cg_ctx_rel = dlsym(cg, "CGContextRelease");
++	pf_sym.iio_dst_url = dlsym(iio, "CGImageDestinationCreateWithURL");
++	pf_sym.iio_dst_add = dlsym(iio, "CGImageDestinationAddImage");
++	pf_sym.iio_dst_fin = dlsym(iio, "CGImageDestinationFinalize");
++	pf_sym.iio_src_url = dlsym(iio, "CGImageSourceCreateWithURL");
++	pf_sym.iio_src_img = dlsym(iio, "CGImageSourceCreateImageAtIndex");
++	pf_sym.cv_fmt = dlsym(cv, "CVPixelBufferGetPixelFormatType");
++	pf_sym.cv_w = dlsym(cv, "CVPixelBufferGetWidth");
++	pf_sym.cv_h = dlsym(cv, "CVPixelBufferGetHeight");
++	pf_sym.cv_bpr = dlsym(cv, "CVPixelBufferGetBytesPerRow");
++	pf_sym.cv_base = dlsym(cv, "CVPixelBufferGetBaseAddress");
++	pf_sym.cv_planes = dlsym(cv, "CVPixelBufferGetPlaneCount");
++	pf_sym.cv_pw = dlsym(cv, "CVPixelBufferGetWidthOfPlane");
++	pf_sym.cv_ph = dlsym(cv, "CVPixelBufferGetHeightOfPlane");
++	pf_sym.cv_pbpr = dlsym(cv, "CVPixelBufferGetBytesPerRowOfPlane");
++	pf_sym.cv_pbase = dlsym(cv, "CVPixelBufferGetBaseAddressOfPlane");
++	pf_sym.cv_lock = dlsym(cv, "CVPixelBufferLockBaseAddress");
++	pf_sym.cv_unlock = dlsym(cv, "CVPixelBufferUnlockBaseAddress");
++	pf_sym.cv_create = dlsym(cv, "CVPixelBufferCreate");
++	pf_sym.cv_rel = dlsym(cv, "CVPixelBufferRelease");
++	pf_sym.cv_attach = dlsym(cv, "CVBufferSetAttachment");
++	CFStringRef *p_srgb = dlsym(cg, "kCGColorSpaceSRGB");
++	CFStringRef *p_qual = dlsym(iio, "kCGImageDestinationLossyCompressionQuality");
++	CFStringRef *p_ios = dlsym(cv, "kCVPixelBufferIOSurfacePropertiesKey");
++	CFStringRef *p_cgcs = dlsym(cv, "kCVImageBufferCGColorSpaceKey");
++	pf_sym.k_srgb = p_srgb ? *p_srgb : CFSTR("kCGColorSpaceSRGB");
++	pf_sym.k_quality = p_qual ? *p_qual : CFSTR("kCGImageDestinationLossyCompressionQuality");
++	pf_sym.k_iosurface = p_ios ? *p_ios : CFSTR("IOSurfaceProperties");
++	pf_sym.k_cgcs = p_cgcs ? *p_cgcs : CFSTR("CGColorSpace");
++	if (!pf_sym.cg_w || !pf_sym.iio_dst_url || !pf_sym.iio_dst_fin || !pf_sym.iio_src_url ||
++	    !pf_sym.cv_create || !pf_sym.cv_lock || !pf_sym.cg_ctx_create) {
++		pf_sym.loaded = -1;
++		return 0;
++	}
++	pf_sym.loaded = 1;
++	return 1;
++}
++
++static void
++pf_free_buf(void *info, const void *data, size_t size)
++{
++	(void)info;
++	(void)size;
++	free((void *)data);
++}
++
++static inline uint8_t
++pf_clamp_u8(int v)
++{
++	return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
++static bool
++pf_write_cgimage(void *img, id url, bool use_png)
++{
++	if (!pf_load_syms() || img == NULL || url == NULL) {
++		return false;
++	}
++	CFStringRef uti = use_png ? CFSTR("public.png") : CFSTR("public.jpeg");
++	void *dst = pf_sym.iio_dst_url((CFURLRef)url, uti, 1, NULL);
++	if (dst == NULL) {
++		return false;
++	}
++	CFDictionaryRef opts = NULL;
++	if (!use_png && pf_sym.k_quality != NULL) {
++		double q = 0.92;
++		CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &q);
++		if (num != NULL) {
++			const void *ks[1] = { pf_sym.k_quality };
++			const void *vs[1] = { num };
++			opts = CFDictionaryCreate(kCFAllocatorDefault, ks, vs, 1,
++			    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++			CFRelease(num);
++		}
++	}
++	pf_sym.iio_dst_add(dst, img, opts);
++	bool ok = pf_sym.iio_dst_fin(dst);
++	if (opts != NULL) {
++		CFRelease(opts);
++	}
++	CFRelease(dst);
++	return ok;
++}
++
++/*
++ * +[PFParallaxAssetResource saveImage:toURL:error:] writes proxy.heic via ImageIO HEIC,
++ * which fails without an Apple hardware HEVC encoder. Write JPEG/PNG instead; ImageIO's
++ * CGImageSource in +[PFParallaxAssetResource newImageWithContentsOfURL:error:] detects
++ * format by magic bytes regardless of the .heic filename.
++ */
++static BOOL
++hakios_pf_save_image(id self, SEL sel, void *img, id url, id *err)
++{
++	(void)self;
++	(void)sel;
++	(void)err;
++	if (!pf_load_syms() || img == NULL || url == NULL) {
++		return NO;
++	}
++	uint32_t ai = pf_sym.cg_alpha ? pf_sym.cg_alpha(img) : 0;
++	/* kCGImageAlphaPremultipliedLast(1), PremultipliedFirst(2), Last(3), First(4), Only(7) */
++	bool has_alpha = (ai == 1 || ai == 2 || ai == 3 || ai == 4 || ai == 7);
++	return pf_write_cgimage(img, url, has_alpha) ? YES : NO;
++}
++
++static bool
++pf_save_pixel_buffer(void *pb, id url, bool *out_png)
++{
++	if (!pf_load_syms() || pb == NULL || url == NULL) {
++		return false;
++	}
++	uint32_t fmt = pf_sym.cv_fmt(pb);
++	size_t w = pf_sym.cv_w(pb), h = pf_sym.cv_h(pb);
++	if (w == 0 || h == 0) {
++		return false;
++	}
++	if (pf_sym.cv_lock(pb, 1 /* kCVPixelBufferLock_ReadOnly */) != 0) {
++		return false;
++	}
++	uint8_t *buf = NULL;
++	size_t bpr = 0;
++	uint32_t bitmap_info = 0;
++	bool use_png = false;
++
++	if ((fmt == 0x34323066u /* '420f' */ || fmt == 0x34323076u /* '420v' */) &&
++	    pf_sym.cv_planes(pb) >= 2) {
++		const uint8_t *luma = (const uint8_t *)pf_sym.cv_pbase(pb, 0);
++		const uint8_t *chroma = (const uint8_t *)pf_sym.cv_pbase(pb, 1);
++		size_t lrow = pf_sym.cv_pbpr(pb, 0), crow = pf_sym.cv_pbpr(pb, 1);
++		size_t cw = pf_sym.cv_pw(pb, 1), ch = pf_sym.cv_ph(pb, 1);
++		if (luma != NULL && chroma != NULL && cw > 0 && ch > 0) {
++			bpr = w * 4;
++			buf = (uint8_t *)malloc(bpr * h);
++			if (buf != NULL) {
++				bool video = (fmt == 0x34323076u);
++				for (size_t y = 0; y < h; y++) {
++					const uint8_t *l = luma + y * lrow;
++					size_t cy = (y / 2) < ch ? (y / 2) : (ch - 1);
++					const uint8_t *c = chroma + cy * crow;
++					uint8_t *out = buf + y * bpr;
++					for (size_t x = 0; x < w; x++) {
++						size_t cx = (x / 2) < cw ? (x / 2) : (cw - 1);
++						int cb = (int)c[cx * 2] - 128;
++						int cr = (int)c[cx * 2 + 1] - 128;
++						if (video) {
++							int yy = (int)l[x] - 16;
++							out[x * 4 + 0] = pf_clamp_u8((298 * yy + 409 * cr + 128) >> 8);
++							out[x * 4 + 1] = pf_clamp_u8((298 * yy - 100 * cb - 208 * cr + 128) >> 8);
++							out[x * 4 + 2] = pf_clamp_u8((298 * yy + 516 * cb + 128) >> 8);
++						} else {
++							int yy = (int)l[x];
++							out[x * 4 + 0] = pf_clamp_u8(yy + ((359 * cr + 128) >> 8));
++							out[x * 4 + 1] = pf_clamp_u8(yy - ((88 * cb + 183 * cr + 128) >> 8));
++							out[x * 4 + 2] = pf_clamp_u8(yy + ((454 * cb + 128) >> 8));
++						}
++						out[x * 4 + 3] = 255;
++					}
++				}
++				/* kCGImageAlphaNoneSkipLast (5) | kCGBitmapByteOrderDefault (0) */
++				bitmap_info = 5u;
++				use_png = false;
++			}
++		}
++	} else if (fmt == 0x42475241u /* 'BGRA' */ || fmt == 0x52474241u /* 'RGBA' */) {
++		const uint8_t *src = (const uint8_t *)pf_sym.cv_base(pb);
++		size_t srow = pf_sym.cv_bpr(pb);
++		if (src != NULL && srow >= w * 4) {
++			bpr = w * 4;
++			buf = (uint8_t *)malloc(bpr * h);
++			if (buf != NULL) {
++				for (size_t y = 0; y < h; y++) {
++					memcpy(buf + y * bpr, src + y * srow, bpr);
++				}
++				/* BGRA: PremultipliedFirst(2)|ByteOrder32Little(0x2000); RGBA: PremultipliedLast(1)|ByteOrder32Big(0x1000) */
++				bitmap_info = (fmt == 0x42475241u) ? (0x2000u | 2u) : (0x1000u | 1u);
++				use_png = true;
++			}
++		}
++	}
++	pf_sym.cv_unlock(pb, 1);
++	if (buf == NULL) {
++		return false;
++	}
++	void *cs = pf_sym.cg_cs_name ? pf_sym.cg_cs_name(pf_sym.k_srgb) : pf_sym.cg_cs_rgb();
++	void *dp = pf_sym.cg_dp_data(NULL, buf, bpr * h, pf_free_buf);
++	if (dp == NULL) {
++		free(buf);
++		if (cs != NULL) pf_sym.cg_cs_rel(cs);
++		return false;
++	}
++	void *cg = pf_sym.cg_img_create(w, h, 8, 32, bpr, cs, bitmap_info, dp, NULL, false, 0);
++	pf_sym.cg_dp_rel(dp);
++	if (cs != NULL) {
++		pf_sym.cg_cs_rel(cs);
++	}
++	if (cg == NULL) {
++		return false;
++	}
++	bool ok = pf_write_cgimage(cg, url, use_png);
++	pf_sym.cg_img_rel(cg);
++	if (out_png != NULL) {
++		*out_png = use_png;
++	}
++	return ok;
++}
++
++static void *
++pf_load_pixel_buffer(id url)
++{
++	if (!pf_load_syms() || url == NULL) {
++		return NULL;
++	}
++	void *src = pf_sym.iio_src_url((CFURLRef)url, NULL);
++	if (src == NULL) {
++		return NULL;
++	}
++	void *cg = pf_sym.iio_src_img(src, 0, NULL);
++	CFRelease(src);
++	if (cg == NULL) {
++		return NULL;
++	}
++	size_t w = pf_sym.cg_w(cg), h = pf_sym.cg_h(cg);
++	if (w == 0 || h == 0) {
++		pf_sym.cg_img_rel(cg);
++		return NULL;
++	}
++	CFDictionaryRef empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
++	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	const void *ks[1] = { pf_sym.k_iosurface };
++	const void *vs[1] = { empty };
++	CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, ks, vs, 1,
++	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	void *pb = NULL;
++	int st = pf_sym.cv_create(kCFAllocatorDefault, w, h, 0x42475241u /* 'BGRA' */, attrs, &pb);
++	if (attrs != NULL) CFRelease(attrs);
++	if (empty != NULL) CFRelease(empty);
++	if (st != 0 || pb == NULL) {
++		pf_sym.cg_img_rel(cg);
++		return NULL;
++	}
++	void *cs = pf_sym.cg_cs_name ? pf_sym.cg_cs_name(pf_sym.k_srgb) : pf_sym.cg_cs_rgb();
++	if (pf_sym.cv_lock(pb, 0) == 0) {
++		void *base = pf_sym.cv_base(pb);
++		size_t bpr = pf_sym.cv_bpr(pb);
++		void *ctx = pf_sym.cg_ctx_create(base, w, h, 8, bpr, cs, 0x2000u | 2u /* BGRA premul */);
++		if (ctx != NULL) {
++			pf_rect_t r = { { 0.0, 0.0 }, { (double)w, (double)h } };
++			pf_sym.cg_ctx_draw(ctx, r, cg);
++			pf_sym.cg_ctx_rel(ctx);
++		}
++		pf_sym.cv_unlock(pb, 0);
++	}
++	if (cs != NULL) {
++		if (pf_sym.cv_attach != NULL && pf_sym.k_cgcs != NULL) {
++			pf_sym.cv_attach(pb, pf_sym.k_cgcs, cs, 1 /* kCVAttachmentMode_ShouldPropagate */);
++		}
++		pf_sym.cg_cs_rel(cs);
++	}
++	pf_sym.cg_img_rel(cg);
++	return pb;
++}
++
++static unsigned long
++pf_layer_option_bit(id layer)
++{
++	if (SEND(BOOL, layer, "isDebug")) return 0x10UL;
++	if (SEND(BOOL, layer, "isBackfill")) return 0x2UL;
++	if (SEND(BOOL, layer, "isInactive")) return 0x4UL;
++	return 0x1UL;
++}
++
++static id (*orig_pf_load_layer_stack)(id, SEL, id, unsigned long, id *);
++
++static BOOL
++hakios_pf_save_layer_stack(id self, SEL sel, id stack, id url, unsigned long options, id *err)
++{
++	(void)self;
++	(void)sel;
++	if (stack == NULL || url == NULL) {
++		return NO;
++	}
++	void *pool = objc_autoreleasePoolPush();
++	Class fm_cls = objc_getClass("NSFileManager");
++	Class num_cls = objc_getClass("NSNumber");
++	Class str_cls = objc_getClass("NSString");
++	Class md_cls = objc_getClass("NSMutableDictionary");
++	Class ma_cls = objc_getClass("NSMutableArray");
++	Class layout_cls = objc_getClass("PFParallaxLayout");
++	id fm = SEND(id, fm_cls, "defaultManager");
++	BOOL mk = ((BOOL (*)(id, SEL, id, BOOL, id, id *))objc_msgSend)(
++	    fm, sel_registerName("createDirectoryAtURL:withIntermediateDirectories:attributes:error:"),
++	    url, YES, NULL, err);
++	if (!mk) {
++		objc_autoreleasePoolPop(pool);
++		return NO;
++	}
++	id layers = SEND(id, stack, "layers");
++	long count = layers ? SEND(long, layers, "count") : 0;
++	id saved_layers = SEND(id, ma_cls, "array");
++	for (long i = 0; i < count; i++) {
++		id layer = SEND1(id, layers, "objectAtIndex:", long, i);
++		unsigned long bit = pf_layer_option_bit(layer);
++		if (options != 0 && (options & bit) == 0) {
++			continue;
++		}
++		void *pb = SEND(void *, layer, "image");
++		if (pb == NULL) {
++			continue;
++		}
++		uint32_t fmt = pf_load_syms() ? pf_sym.cv_fmt(pb) : 0;
++		bool expect_png = (fmt == 0x42475241u || fmt == 0x52474241u);
++		char fn[64];
++		snprintf(fn, sizeof(fn), "hakios_layer_%ld.%s", i, expect_png ? "png" : "jpg");
++		id fname = SEND1(id, str_cls, "stringWithUTF8String:", const char *, fn);
++		id lurl = SEND1(id, url, "URLByAppendingPathComponent:", id, fname);
++		bool actual_png = expect_png;
++		if (!pf_save_pixel_buffer(pb, lurl, &actual_png)) {
++			objc_autoreleasePoolPop(pool);
++			return NO;
++		}
++		id ident = SEND(id, layer, "identifier");
++		pf_rect_t fr = SEND(pf_rect_t, layer, "frame");
++		double z = SEND(double, layer, "zPosition");
++		id ld = SEND(id, md_cls, "dictionary");
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), ident ? ident : (id)CFSTR("background"), (id)CFSTR("identifier"));
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), fname, (id)CFSTR("file"));
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, fr.origin.x), (id)CFSTR("x"));
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, fr.origin.y), (id)CFSTR("y"));
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, fr.size.width), (id)CFSTR("w"));
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, fr.size.height), (id)CFSTR("h"));
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, z), (id)CFSTR("z"));
++		((void (*)(id, SEL, id, id))objc_msgSend)(ld, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithUnsignedLong:", unsigned long, bit), (id)CFSTR("bit"));
++		SEND1(void, saved_layers, "addObject:", id, ld);
++	}
++	pf_size_t sz = SEND(pf_size_t, stack, "size");
++	BOOL depth = SEND(BOOL, stack, "depthEnabled");
++	BOOL pdis = SEND(BOOL, stack, "parallaxDisabled");
++	double lum = SEND(double, stack, "clockAreaLuminance");
++	id layout = SEND(id, stack, "layout");
++	id ldict = (layout && layout_cls) ? SEND1(id, layout_cls, "dictionaryWithLayout:", id, layout) : NULL;
++	id root = SEND(id, md_cls, "dictionary");
++	((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithInt:", int, 1), (id)CFSTR("version"));
++	((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, sz.width), (id)CFSTR("width"));
++	((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, sz.height), (id)CFSTR("height"));
++	((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithBool:", BOOL, depth), (id)CFSTR("depthEnabled"));
++	((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithBool:", BOOL, pdis), (id)CFSTR("parallaxDisabled"));
++	((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), SEND1(id, num_cls, "numberWithDouble:", double, lum), (id)CFSTR("clockAreaLuminance"));
++	if (ldict != NULL) {
++		((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), ldict, (id)CFSTR("layout"));
++	}
++	((void (*)(id, SEL, id, id))objc_msgSend)(root, sel_registerName("setObject:forKey:"), saved_layers, (id)CFSTR("layers"));
++	id plist_url = SEND1(id, url, "URLByAppendingPathComponent:", id, (id)CFSTR("hakios_layerstack.plist"));
++	BOOL wok = ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(root, sel_registerName("writeToURL:atomically:"), plist_url, YES);
++	objc_autoreleasePoolPop(pool);
++	return wok;
++}
++
++static id
++hakios_pf_load_layer_stack(id self, SEL sel, id url, unsigned long options, id *err)
++{
++	if (url == NULL) {
++		return orig_pf_load_layer_stack ? orig_pf_load_layer_stack(self, sel, url, options, err) : NULL;
++	}
++	void *pool = objc_autoreleasePoolPush();
++	id plist_url = SEND1(id, url, "URLByAppendingPathComponent:", id, (id)CFSTR("hakios_layerstack.plist"));
++	id fm = SEND(id, objc_getClass("NSFileManager"), "defaultManager");
++	id path = plist_url ? SEND(id, plist_url, "path") : NULL;
++	if (path == NULL || !SEND1(BOOL, fm, "fileExistsAtPath:", id, path)) {
++		objc_autoreleasePoolPop(pool);
++		return orig_pf_load_layer_stack ? orig_pf_load_layer_stack(self, sel, url, options, err) : NULL;
++	}
++	id root = SEND1(id, objc_getClass("NSDictionary"), "dictionaryWithContentsOfURL:", id, plist_url);
++	if (root == NULL) {
++		objc_autoreleasePoolPop(pool);
++		return NULL;
++	}
++	Class layout_cls = objc_getClass("PFParallaxLayout");
++	Class layer_cls = objc_getClass("PFParallaxLayer");
++	Class stack_cls = objc_getClass("PFParallaxLayerStack");
++	id ldict = SEND1(id, root, "objectForKey:", id, (id)CFSTR("layout"));
++	id layout = (ldict && layout_cls) ? SEND1(id, layout_cls, "layoutWithDictionary:", id, ldict) : NULL;
++	id n_w = SEND1(id, root, "objectForKey:", id, (id)CFSTR("width"));
++	id n_h = SEND1(id, root, "objectForKey:", id, (id)CFSTR("height"));
++	id n_depth = SEND1(id, root, "objectForKey:", id, (id)CFSTR("depthEnabled"));
++	id n_pdis = SEND1(id, root, "objectForKey:", id, (id)CFSTR("parallaxDisabled"));
++	id n_lum = SEND1(id, root, "objectForKey:", id, (id)CFSTR("clockAreaLuminance"));
++	pf_size_t sz = { n_w ? SEND(double, n_w, "doubleValue") : 0.0, n_h ? SEND(double, n_h, "doubleValue") : 0.0 };
++	BOOL depth = n_depth ? SEND(BOOL, n_depth, "boolValue") : NO;
++	BOOL pdis = n_pdis ? SEND(BOOL, n_pdis, "boolValue") : NO;
++	double lum = n_lum ? SEND(double, n_lum, "doubleValue") : -1.0;
++
++	id layers_in = SEND1(id, root, "objectForKey:", id, (id)CFSTR("layers"));
++	long count = layers_in ? SEND(long, layers_in, "count") : 0;
++	id layers_out = SEND(id, objc_getClass("NSMutableArray"), "array");
++	for (long i = 0; i < count; i++) {
++		id ld = SEND1(id, layers_in, "objectAtIndex:", long, i);
++		id n_bit = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("bit"));
++		unsigned long bit = n_bit ? SEND(unsigned long, n_bit, "unsignedLongValue") : 0x1UL;
++		if ((options & bit) == 0) {
++			continue;
++		}
++		id fname = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("file"));
++		id ident = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("identifier"));
++		if (fname == NULL || ident == NULL) {
++			continue;
++		}
++		id lurl = SEND1(id, url, "URLByAppendingPathComponent:", id, fname);
++		void *pb = pf_load_pixel_buffer(lurl);
++		if (pb == NULL) {
++			continue;
++		}
++		id nx = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("x"));
++		id ny = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("y"));
++		id nw = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("w"));
++		id nh = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("h"));
++		id nz = SEND1(id, ld, "objectForKey:", id, (id)CFSTR("z"));
++		pf_rect_t fr = {
++			{ nx ? SEND(double, nx, "doubleValue") : 0.0, ny ? SEND(double, ny, "doubleValue") : 0.0 },
++			{ nw ? SEND(double, nw, "doubleValue") : 0.0, nh ? SEND(double, nh, "doubleValue") : 0.0 }
++		};
++		double z = nz ? SEND(double, nz, "doubleValue") : 0.0;
++		id layer = ((id (*)(id, SEL, void *, pf_rect_t, double, id))objc_msgSend)(
++		    (id)layer_cls, sel_registerName("imageLayer:frame:zPosition:identifier:"),
++		    pb, fr, z, ident);
++		pf_sym.cv_rel(pb);
++		if (layer != NULL) {
++			SEND1(void, layers_out, "addObject:", id, layer);
++		}
++	}
++	id alloced = SEND(id, stack_cls, "alloc");
++	id stack = ((id (*)(id, SEL, id, pf_size_t, id, BOOL, BOOL, double))objc_msgSend)(
++	    alloced, sel_registerName("initWithLayers:size:layout:depthEnabled:parallaxDisabled:clockAreaLuminance:"),
++	    layers_out, sz, layout, depth, pdis, lum);
++	objc_autoreleasePoolPop(pool);
++	return stack ? objc_autorelease(stack) : NULL;
++}
++
++static void
++try_hook_pf_archiver(void)
++{
++	int ok = 1;
++	Class res_cls = objc_getClass("PFParallaxAssetResource");
++	if (res_cls != Nil) {
++		Method m = class_getClassMethod(res_cls, sel_registerName("saveImage:toURL:error:"));
++		if (m != NULL && method_getImplementation(m) != (IMP)hakios_pf_save_image) {
++			method_setImplementation(m, (IMP)hakios_pf_save_image);
++		}
++	} else {
++		ok = 0;
++	}
++	Class arch_cls = objc_getClass("PFParallaxLayerStackArchiver");
++	if (arch_cls != Nil) {
++		Method ms = class_getClassMethod(arch_cls, sel_registerName("saveLayerStack:toURL:options:error:"));
++		if (ms != NULL && method_getImplementation(ms) != (IMP)hakios_pf_save_layer_stack) {
++			method_setImplementation(ms, (IMP)hakios_pf_save_layer_stack);
++		}
++		Method ml = class_getClassMethod(arch_cls, sel_registerName("loadLayerStackFromURL:options:error:"));
++		if (ml != NULL && method_getImplementation(ml) != (IMP)hakios_pf_load_layer_stack) {
++			orig_pf_load_layer_stack = (id (*)(id, SEL, id, unsigned long, id *))method_setImplementation(ml, (IMP)hakios_pf_load_layer_stack);
++		}
++	} else {
++		ok = 0;
++	}
++	if (ok) {
++		pf_archiver_hooked = 1;
++	}
++}
++
++static BOOL
++hakios_pi_mps_bypass(id self, SEL sel, id inputs, id args, id output, id *err)
++{
++	(void)self;
++	(void)sel;
++	(void)args;
++	(void)err;
++	if (inputs == NULL || output == NULL) {
++		return YES;
++	}
++	long n = SEND(long, inputs, "count");
++	if (n <= 0) {
++		return YES;
++	}
++	id in0 = SEND1(id, inputs, "objectAtIndex:", long, 0);
++	SEL sel_cb = sel_registerName("metalCommandBuffer");
++	SEL sel_tex = sel_registerName("metalTexture");
++	if (in0 == NULL || !class_respondsToSelector(object_getClass(output), sel_cb) ||
++	    !class_respondsToSelector(object_getClass(output), sel_tex) ||
++	    !class_respondsToSelector(object_getClass(in0), sel_tex)) {
++		return YES;
++	}
++	id cb = SEND(id, output, "metalCommandBuffer");
++	id dst = SEND(id, output, "metalTexture");
++	id src = SEND(id, in0, "metalTexture");
++	if (cb != NULL && src != NULL && dst != NULL) {
++		unsigned long sf = SEND(unsigned long, src, "pixelFormat");
++		unsigned long df = SEND(unsigned long, dst, "pixelFormat");
++		if (sf == df) {
++			unsigned long sw = SEND(unsigned long, src, "width");
++			unsigned long sh = SEND(unsigned long, src, "height");
++			unsigned long dw = SEND(unsigned long, dst, "width");
++			unsigned long dh = SEND(unsigned long, dst, "height");
++			unsigned long w = sw < dw ? sw : dw;
++			unsigned long h = sh < dh ? sh : dh;
++			if (w > 0 && h > 0) {
++				typedef struct { unsigned long x, y, z; } mtl_origin_t;
++				typedef struct { unsigned long width, height, depth; } mtl_size_t;
++				id blit = SEND(id, cb, "blitCommandEncoder");
++				if (blit != NULL) {
++					mtl_origin_t zero = { 0, 0, 0 };
++					mtl_size_t sz = { w, h, 1 };
++					((void (*)(id, SEL, id, unsigned long, unsigned long, mtl_origin_t, mtl_size_t,
++					    id, unsigned long, unsigned long, mtl_origin_t))objc_msgSend)(
++					    blit,
++					    sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
++					    src, 0, 0, zero, sz, dst, 0, 0, zero);
++					SEND(void, blit, "endEncoding");
++				}
++			}
++		}
++	}
++	return YES;
++}
++
++static void
++try_hook_pi_mps_kernels(void)
++{
++	static const char *const klasses[] = {
++		"_PIDynamicGuidedProcessorKernel",
++		"PISegmentationMPSReduceProcessor",
++		"PISpatioTemporalGuidedFilterProcessor",
++	};
++	int found_all = 1;
++	SEL sel = sel_registerName("processWithInputs:arguments:output:error:");
++	for (unsigned i = 0; i < sizeof(klasses) / sizeof(klasses[0]); i++) {
++		Class c = objc_getClass(klasses[i]);
++		if (c == Nil) {
++			found_all = 0;
++			continue;
++		}
++		Method m = class_getClassMethod(c, sel);
++		if (m != NULL && method_getImplementation(m) != (IMP)hakios_pi_mps_bypass) {
++			method_setImplementation(m, (IMP)hakios_pi_mps_bypass);
++		}
++	}
++	if (found_all) {
++		pi_mps_hooked = 1;
++	}
++}
++
++static void
++pi_image_added(__unused const struct mach_header *mh, __unused intptr_t vmaddr_slide)
++{
++	if (!pi_mps_hooked) {
++		try_hook_pi_mps_kernels();
++	}
++	if (!pf_archiver_hooked) {
++		try_hook_pf_archiver();
++	}
++}
++
++static void
++install_pf_and_pi_hooks(void)
++{
++	try_hook_pf_archiver();
++	try_hook_pi_mps_kernels();
++	if ((!pi_mps_hooked || !pf_archiver_hooked) && !pi_dyld_registered) {
++		pi_dyld_registered = 1;
++		_dyld_register_func_for_add_image(pi_image_added);
++	}
++}
++
 +/*
 + * In poster extensions (e.g. PhotosPosterProvider -> NeutrinoCore -> CILocalLight-stats),
 + * +[CIContext contextWithOptions:] without an MTLDevice falls through to CI::GLContext::init()
@@ -9649,6 +10574,7 @@ index ed0d12f..58c15ec 100644
 +redirect_software_cicontext_to_metal(const char *name)
 +{
 +	clamp_metal_layer_xr();
++	install_pf_and_pi_hooks();
 +	(void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
 +	(void)dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY);
 +	id (*create_dev)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
@@ -9716,7 +10642,7 @@ index ed0d12f..58c15ec 100644
  	int token;
  
  	if (name == NULL) {
-@@ -1621,6 +2936,7 @@ hakios_springboard_init(void)
+@@ -1621,6 +3586,7 @@ hakios_springboard_init(void)
  	if (strcmp(name, "SpringBoard") != 0) {
  		static char who[64];
  
@@ -9724,10 +10650,11 @@ index ed0d12f..58c15ec 100644
  		snprintf(who, sizeof(who), " of %s", name);
  		layers_of = who;
  		if ((say_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
-@@ -1628,6 +2944,14 @@ hakios_springboard_init(void)
+@@ -1628,6 +3594,15 @@ hakios_springboard_init(void)
  		}
  		poster_log();
  		watch_for_faults();
++		install_pf_and_pi_hooks();
 +		if (strcmp(name, "PosterBoard") == 0 || strcmp(name, "PaperBoard") == 0) {
 +			disable_metal_in_poster_host(name);
 +			if (strcmp(name, "PosterBoard") == 0) {
@@ -9739,13 +10666,14 @@ index ed0d12f..58c15ec 100644
  		{
  			/* the poster's stuck main thread only with its log (poster_log=1): its lines fill the kept ones */
  			char args[1024] = "";
-@@ -1661,11 +2985,16 @@ hakios_springboard_init(void)
+@@ -1661,11 +3636,17 @@ hakios_springboard_init(void)
  	show_camera_icon(12);
  	show_camera_icon(40);
  	load_tweaks();
 +	rebind_palette18_mtl();
  	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
  	watch_for_faults();
++	install_pf_and_pi_hooks();
  	watch_for_hangs();
  	profile_if_asked();
  	wallpaper_any_screen_class();
@@ -9756,7 +10684,7 @@ index ed0d12f..58c15ec 100644
  	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state);
  	original_set_setup_required_reason = (void (*)(id, SEL, long))replace_method("SBSetupManager",
  	    "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason);
-@@ -1674,8 +3003,24 @@ hakios_springboard_init(void)
+@@ -1674,8 +3655,24 @@ hakios_springboard_init(void)
  	plain_vibrancy();
  	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
  	    (IMP)lock_long_press);
@@ -9783,7 +10711,7 @@ index ed0d12f..58c15ec 100644
  	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
  	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
  	/*
-@@ -1767,6 +3112,8 @@ hakios_springboard_init(void)
+@@ -1767,6 +3764,8 @@ hakios_springboard_init(void)
  		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
  		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
  		battery_post_notifications();
@@ -9816,7 +10744,7 @@ index a0f35d7..6ebfd21 100644
  	d->sampler_count = s->sampler_count;
  	for (unsigned i = 0; i < s->sampler_count; i++) {
 diff --git a/userland/src/metal/import.cpp b/userland/src/metal/import.cpp
-index a9fb818..1eb022c 100644
+index a9fb818..532d4d9 100644
 --- a/userland/src/metal/import.cpp
 +++ b/userland/src/metal/import.cpp
 @@ -133,7 +133,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
@@ -9828,7 +10756,7 @@ index a9fb818..1eb022c 100644
  				road->kind = RWM_IMPORT_COPY_IN;
  			}
  			return copy;
-@@ -150,11 +150,14 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -150,11 +150,15 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  		snprintf(line, sizeof(line), "!rwm ycbcr: no RGBA8 texture: %s", why2);
  		say(line);
  	}
@@ -9837,18 +10765,19 @@ index a9fb818..1eb022c 100644
 -	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
 -	     shape.pixel_format == 30 || shape.pixel_format == 10) && air->texture_create != nullptr &&
 -	    air->texture_write != nullptr) {
-+	/* read and never drawn into (MTLTextureUsageRenderTarget, 0x4, not asked for): copied in,
-+	 * including individual planes (plane 0 R8 / plane 1 RG8) of biplanar YCbCr IOSurfaces for
-+	 * CVMetalTextureCache / PhotosPicker / CoreImage */
++	/* read and never drawn or written into (neither MTLTextureUsageShaderWrite 0x2 nor
++	 * MTLTextureUsageRenderTarget 0x4 asked for): copied in, including individual planes
++	 * (plane 0 R8 / plane 1 RG8) of biplanar YCbCr IOSurfaces for CVMetalTextureCache /
++	 * PhotosPicker / CoreImage */
 +	const size_t surface_planes = IOSurfaceGetPlaneCount(s);
 +	const bool plane_ok = (surface_planes <= 1 && plane == 0) || (surface_planes > 1 && plane < surface_planes);
 +	const size_t bpp = rwm_texel_bytes(shape.pixel_format);
-+	if (texture == nullptr && plane_ok && !(shape.usage & 0x4) && bpp != 0 &&
++	if (texture == nullptr && plane_ok && !(shape.usage & 0x6) && bpp != 0 &&
 +	    air->texture_create != nullptr && air->texture_write != nullptr) {
  		char why2[256] = { 0 };
  		struct rwa_texture *own = air->texture_create(device, &shape, why2, sizeof(why2));
  
-@@ -162,7 +165,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -162,7 +166,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  			struct rwm_texture *copy = rwm_texture_new(own, &shape);
  
  			if (copy != nullptr) {
@@ -9857,27 +10786,29 @@ index a9fb818..1eb022c 100644
  				road->kind = RWM_IMPORT_COPY_IN;
  			}
  			return copy;
-@@ -174,8 +177,8 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -174,8 +178,8 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  			rwm_print("no texture to copy a surface into: %s\n", why2);
  		}
  	}
 -	if (texture == nullptr && plane == 0 && shape.pixel_format == 80 && air->texture_create != nullptr &&
 -	    air->texture_read != nullptr) {
-+	if (texture == nullptr && plane == 0 && surface_planes <= 1 && bpp != 0 &&
++	if (texture == nullptr && plane_ok && bpp != 0 &&
 +	    air->texture_create != nullptr && air->texture_read != nullptr) {
  		char why2[256] = { 0 };
  
  		texture = air->texture_create(device, &shape, why2, sizeof(why2));
-@@ -193,6 +196,9 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -193,7 +197,10 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  				say(line);
  			}
  			if (copy != nullptr) {
+-				rwm_texture_copy_back_to(copy, s);
 +				if ((shape.usage & 0x1) && air->texture_write != nullptr) {
-+					rwm_texture_copy_in_from(copy, s, false, 0);
++					rwm_texture_copy_in_from(copy, s, false, plane);
 +				}
- 				rwm_texture_copy_back_to(copy, s);
++				rwm_texture_copy_back_to(copy, s, plane);
  				road->kind = RWM_IMPORT_COPY_BACK;
  			}
+ 			return copy;
 diff --git a/userland/src/metal/run.cpp b/userland/src/metal/run.cpp
 index 73dca3b..f4c896b 100644
 --- a/userland/src/metal/run.cpp
@@ -9891,10 +10822,10 @@ index 73dca3b..f4c896b 100644
  		}
  	}
 diff --git a/userland/src/metal/rwm.h b/userland/src/metal/rwm.h
-index abe631e..07a16ed 100644
+index abe631e..6544e86 100644
 --- a/userland/src/metal/rwm.h
 +++ b/userland/src/metal/rwm.h
-@@ -149,7 +149,8 @@ struct rwm_texture *rwm_texture_new(struct rwa_texture *texture, const struct rw
+@@ -149,9 +149,10 @@ struct rwm_texture *rwm_texture_new(struct rwa_texture *texture, const struct rw
  void rwm_texture_free(struct rwm_texture *texture);
  struct rwa_texture *rwm_texture_mesa(const struct rwm_texture *texture);
  const struct rwa_texture_shape *rwm_texture_shape(const struct rwm_texture *texture);
@@ -9902,13 +10833,20 @@ index abe631e..07a16ed 100644
 +size_t rwm_texel_bytes(unsigned format);
 +void rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool two_planes, unsigned plane);
  int rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_t why_size);
- void rwm_texture_copy_back_to(struct rwm_texture *texture, IOSurfaceRef surface);
+-void rwm_texture_copy_back_to(struct rwm_texture *texture, IOSurfaceRef surface);
++void rwm_texture_copy_back_to(struct rwm_texture *texture, IOSurfaceRef surface, unsigned plane);
  bool rwm_texture_has_surface(const struct rwm_texture *texture);
+ /* its texels written or read at once, outside any command buffer, after the buffers committed before it
+  * (rwm_worker_drain); the library's refusal said, and false (rwm_texture_read_depth: by aspect, either may be NULL) */
 diff --git a/userland/src/metal/texture.cpp b/userland/src/metal/texture.cpp
-index 9c1c513..ed4eb38 100644
+index 9c1c513..b6d8357 100644
 --- a/userland/src/metal/texture.cpp
 +++ b/userland/src/metal/texture.cpp
-@@ -21,6 +21,7 @@ struct rwm_texture {
+@@ -18,9 +18,11 @@ struct rwm_texture {
+ 	struct rwa_texture *texture = nullptr;
+ 	struct rwa_texture_shape shape = {};
+ 	IOSurfaceRef surface = nullptr;   /* the copy-back road's (rwm_texture_sync_surface) */
++	unsigned surface_plane = 0;       /* which plane of surface is copied back */
  	IOSurfaceRef source = nullptr;    /* the copy-in road's (rwm_texture_copy_in) */
  	uint32_t source_seed = 0;         /* the source's seed when it was last copied in */
  	bool source_two_planes = false;   /* ... and it is YCbCr 4:2:0 in two planes, packed into one */
@@ -9916,7 +10854,7 @@ index 9c1c513..ed4eb38 100644
  	uint32_t in_place = 0;            /* the surface it lies over, drawn in place (src/metal/import.cpp) */
  
  	~rwm_texture()
-@@ -116,22 +117,57 @@ covers(IOSurfaceRef surface, const plane &p, size_t bytes, size_t rows)
+@@ -116,22 +118,50 @@ covers(IOSurfaceRef surface, const plane &p, size_t bytes, size_t rows)
  	return end <= alloc;
  }
  
@@ -9958,19 +10896,12 @@ index 9c1c513..ed4eb38 100644
 +	return texel_bytes(format);
 +}
 +
-+bool
-+needs_rb_swap(IOSurfaceRef surface, unsigned format)
-+{
-+	const uint32_t fourcc = (uint32_t)IOSurfaceGetPixelFormat(surface);
-+
-+	if (fourcc == 0x42475241u /* 'BGRA' */ && (format == 70 || format == 71)) {
-+		return true;
-+	}
-+	if (fourcc == 0x52474241u /* 'RGBA' */ && (format == 80 || format == 81)) {
-+		return true;
-+	}
-+	return false;
-+}
++/*
++ * Metal's -[MTLDevice newTextureWithDescriptor:iosurface:plane:] is a raw byte view over the
++ * IOSurface without channel swizzling: CoreImage intentionally aliases 'BGRA' IOSurfaces
++ * (e.g. from PHImageManager) as MTLPixelFormatRGBA8Unorm_sRGB (71) and swizzles .bgra in its
++ * own shader. Swapping R<->B here would double-swap blue<->red.
++ */
 +
 +static inline uint8_t
 +clamp_u8(int v)
@@ -9981,7 +10912,7 @@ index 9c1c513..ed4eb38 100644
  } // namespace
  
  extern "C" struct rwm_texture *
-@@ -174,7 +210,7 @@ rwm_texture_shape(const struct rwm_texture *texture)
+@@ -174,7 +204,7 @@ rwm_texture_shape(const struct rwm_texture *texture)
   * so: the widgets' solid squares (24 October).
   */
  extern "C" void
@@ -9990,7 +10921,7 @@ index 9c1c513..ed4eb38 100644
  {
  	if (texture->source != nullptr) {
  		CFRelease(texture->source);
-@@ -182,6 +218,7 @@ rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool
+@@ -182,6 +212,7 @@ rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool
  	texture->source = (IOSurfaceRef)CFRetain(surface);
  	texture->source_seed = IOSurfaceGetSeed(surface) - 1;
  	texture->source_two_planes = two_planes;
@@ -9998,7 +10929,7 @@ index 9c1c513..ed4eb38 100644
  }
  
  extern "C" int
-@@ -208,16 +245,17 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -208,16 +239,17 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  		return 0;
  	}
  
@@ -10020,7 +10951,7 @@ index 9c1c513..ed4eb38 100644
  	 */
  	if (texture->source_two_planes) {
  		const plane second = plane_of(texture->source, 1);
-@@ -234,6 +272,9 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -234,6 +266,9 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  
  		const uint8_t *luma = first.base, *chroma = second.base;
  		const size_t luma_row = first.row, chroma_row = second.row;
@@ -10030,7 +10961,7 @@ index 9c1c513..ed4eb38 100644
  
  		packed.reset((uint8_t *)malloc((size_t)width * height * 4));
  		if (packed == nullptr) {
-@@ -243,11 +284,33 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -243,11 +278,33 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  			const uint8_t *l = luma + y * luma_row, *c = chroma + (y / 2) * chroma_row;
  			uint8_t *out = packed.get() + (size_t)y * width * 4;
  
@@ -10069,7 +11000,7 @@ index 9c1c513..ed4eb38 100644
  			}
  		}
  		texels = packed.get();
-@@ -260,7 +323,7 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -260,7 +317,7 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  		const size_t texel = texel_bytes(texture->shape.pixel_format);
  
  		if (texel == 0) {
@@ -10078,32 +11009,22 @@ index 9c1c513..ed4eb38 100644
  				 texture->shape.pixel_format);
  			return -1;
  		}
-@@ -271,6 +334,24 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
- 				 texture->shape.pixel_format);
- 			return -1;
- 		}
-+		if (texel == 4 && needs_rb_swap(texture->source, texture->shape.pixel_format)) {
-+			packed.reset((uint8_t *)malloc((size_t)width * height * 4));
-+			if (packed == nullptr) {
-+				return 0;
-+			}
-+			for (unsigned y = 0; y < height; y++) {
-+				const uint8_t *src = first.base + (size_t)y * first.row;
-+				uint8_t *dst = packed.get() + (size_t)y * width * 4;
-+				for (unsigned x = 0; x < width; x++) {
-+					dst[4 * x + 0] = src[4 * x + 2];
-+					dst[4 * x + 1] = src[4 * x + 1];
-+					dst[4 * x + 2] = src[4 * x + 0];
-+					dst[4 * x + 3] = src[4 * x + 3];
-+				}
-+			}
-+			texels = packed.get();
-+			row = (size_t)width * 4;
-+		}
+@@ -288,12 +345,13 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+  * window server's frames reach the display at all.
+  */
+ extern "C" void
+-rwm_texture_copy_back_to(struct rwm_texture *texture, IOSurfaceRef surface)
++rwm_texture_copy_back_to(struct rwm_texture *texture, IOSurfaceRef surface, unsigned plane)
+ {
+ 	if (texture->surface != nullptr) {
+ 		CFRelease(texture->surface);
  	}
- 	*bytes = row * height;
- 	if (air->texture_write(texture->texture, 0, 0, origin, size, texels, row, why, why_size) != 0) {
-@@ -374,11 +455,12 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
+ 	texture->surface = (IOSurfaceRef)CFRetain(surface);
++	texture->surface_plane = plane;
+ }
+ 
+ extern "C" bool
+@@ -374,11 +432,12 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
  	const struct rwm_air *air = rwm_air();
  	const unsigned origin[3] = { 0, 0, 0 };
  	const unsigned size[3] = { texture->shape.width, texture->shape.height, 1 };
@@ -10118,7 +11039,7 @@ index 9c1c513..ed4eb38 100644
  		return 0;
  	}
  	/* one buffer per call: the window server commits from more than one thread, and a buffer
-@@ -391,23 +473,41 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
+@@ -391,23 +450,41 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
  		return -1;
  	}
  
@@ -10134,29 +11055,29 @@ index 9c1c513..ed4eb38 100644
 +			return -1;
 +		}
 +		/* a surface without planes answers the plane calls with zero: the whole-surface ones */
-+		const bool planar = IOSurfaceGetPlaneCount(surface) > 0;
-+		uint8_t *base = (uint8_t *)(planar ? IOSurfaceGetBaseAddressOfPlane(surface, 0)
-+						   : IOSurfaceGetBaseAddress(surface));
-+		const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, 0) : IOSurfaceGetBytesPerRow(surface);
-+		const size_t height = planar ? IOSurfaceGetHeightOfPlane(surface, 0) : IOSurfaceGetHeight(surface);
++		const size_t nplanes = IOSurfaceGetPlaneCount(surface);
++		const unsigned p = texture->surface_plane;
++		uint8_t *base = nullptr;
++		size_t pitch = 0, height = 0;
++		if (nplanes == 0) {
++			if (p == 0) {
++				base = (uint8_t *)IOSurfaceGetBaseAddress(surface);
++				pitch = IOSurfaceGetBytesPerRow(surface);
++				height = IOSurfaceGetHeight(surface);
++			}
++		} else if (p < nplanes) {
++			base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, p);
++			pitch = IOSurfaceGetBytesPerRowOfPlane(surface, p);
++			height = IOSurfaceGetHeightOfPlane(surface, p);
++		}
++		const uint8_t *surf_start = (const uint8_t *)IOSurfaceGetBaseAddress(surface);
 +		const size_t alloc = IOSurfaceGetAllocSize(surface), copy = row < pitch ? row : pitch;
-+		const bool swap_rb = (bpp == 4) && needs_rb_swap(surface, texture->shape.pixel_format);
++		const size_t base_off = (base != nullptr && surf_start != nullptr && base >= surf_start)
++		    ? (size_t)(base - surf_start) : alloc;
 +
 +		for (size_t y = 0; base != nullptr && pitch != 0 && y < rows && y < height &&
-+		     y * pitch + copy <= alloc; y++) {
-+			uint8_t *dst = base + y * pitch;
-+			const uint8_t *src = scratch.get() + y * row;
-+			if (swap_rb) {
-+				const size_t px_count = copy / 4;
-+				for (size_t x = 0; x < px_count; x++) {
-+					dst[4 * x + 0] = src[4 * x + 2];
-+					dst[4 * x + 1] = src[4 * x + 1];
-+					dst[4 * x + 2] = src[4 * x + 0];
-+					dst[4 * x + 3] = src[4 * x + 3];
-+				}
-+			} else {
-+				memcpy(dst, src, copy);
-+			}
++		     base_off + y * pitch + copy <= alloc; y++) {
++			memcpy(base + y * pitch, scratch.get() + y * row, copy);
 +		}
  	}
 -	/* a surface without planes answers the plane calls with zero: the whole-surface ones */
