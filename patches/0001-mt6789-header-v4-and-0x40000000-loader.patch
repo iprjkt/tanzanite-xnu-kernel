@@ -869,7 +869,7 @@ index 81b0dc0..5f7905c 100644
 +	mtk_usb_init();
  }
 diff --git a/kernel/overlay/bsd/dev/mtk_battery.c b/kernel/overlay/bsd/dev/mtk_battery.c
-index cfc5fe9..c40ad1b 100644
+index cfc5fe9..1b21208 100644
 --- a/kernel/overlay/bsd/dev/mtk_battery.c
 +++ b/kernel/overlay/bsd/dev/mtk_battery.c
 @@ -45,6 +45,13 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -952,19 +952,54 @@ index cfc5fe9..c40ad1b 100644
  	}
  	mtk_pwrap_unlock();
  	return ok;
-@@ -275,7 +307,10 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -223,7 +255,8 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+ 	int32_t start_hundredths = -1;  /* Android's percentage, or -1 */
+ 	uint32_t start_charge = 0;
+ 	uint16_t rtc = 0;
+-	bool counted = false, apart_said = false;
++	bool counted = false, apart_said = false, prev_charger = false, have_charger = false;
++	uint32_t unplugged_looks = 0;
+ 
+ 	PE_parse_boot_argn("mtkbatt", &level, sizeof(level));
+ 	pwrap = (volatile uint32_t *)ml_io_map(PWRAP_BASE, 0x1000);
+@@ -263,8 +296,20 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+ 			ma = (int32_t)((int64_t)gauge * FG_COUNT_NA / 1000000);
+ 		}
+ 		rest_mv = mv - ma * CELL_MOHM / 1000;
+-		kept_mv = kept_mv == 0 ? rest_mv : (kept_mv * 3 + rest_mv) / 4;
+-		kept_ma = (kept_ma * 3 + ma) / 4;
++		if (have_charger && charger != prev_charger) {
++			kept_mv = rest_mv;
++			kept_ma = ma;
++		} else {
++			kept_mv = kept_mv == 0 ? rest_mv : (kept_mv * 3 + rest_mv) / 4;
++			kept_ma = (kept_ma * 3 + ma) / 4;
++		}
++		have_charger = true;
++		prev_charger = charger;
++		if (charger) {
++			unplugged_looks = 0;
++		} else if (unplugged_looks < 1000) {
++			unplugged_looks++;
++		}
+ 		by_voltage = percent_of(kept_mv);
+ 		if (current && start_hundredths >= 0 && level != 3) {
+ 			if (!counted) {
+@@ -275,7 +320,12 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
  			/* hundredths of a percent: counts x pAh / (uAh x 100) */
  			by_charge = start_hundredths + (int32_t)((int64_t)(int32_t)(charge - start_charge) * CAR_COUNT_PAH / ((int64_t)CELL_UAH * 100));
  			by_charge = by_charge < 0 ? 0 : by_charge > 10000 ? 10000 : by_charge;
 -			if (by_charge - by_voltage > APART_HUNDREDTHS || by_voltage - by_charge > APART_HUNDREDTHS) {
-+			/* Only cross-check against the open-circuit voltage curve when NOT charging:
-+			 * on high-voltage cells (e.g. 4.48 V tanzanite), charging terminal voltage sits
-+			 * >300 mV above OCV and would falsely discard Android's accurate coulomb counter. */
-+			if (!charger && (by_charge - by_voltage > APART_HUNDREDTHS || by_voltage - by_charge > APART_HUNDREDTHS)) {
++			/* Only cross-check against the open-circuit voltage curve after >= 6 consecutive
++			 * unplugged looks (60 s in normal mode) and only when voltage proves the cell is
++			 * much more depleted than stale RTC claims, so 4.48 V surface voltage or high-load
++			 * IR over-compensation never jumps SOC up to 88-100%. */
++			if (!charger && unplugged_looks >= 6 &&
++			    (by_charge - by_voltage > APART_HUNDREDTHS)) {
  				if (!apart_said) {
  					apart_said = true;
  					printf("mtkbatt: %d%% by the charge and %d%% by the voltage (%d mV at rest): the voltage is believed from here\n",
-@@ -299,7 +334,7 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -299,7 +349,7 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
  			b.status = 2;
  		} else if (b.percent_hundredths >= 9950) {
  			b.status = 4;
@@ -6805,8 +6840,30 @@ index d66e40d..81935d2 100755
  }
  # drivers of one part, wired the way one phone has it (docs/drivers.md)
  PART_DRIVERS = ('touch', 'camera', 'connsys')
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index 947c659..e3379bf 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -4112,6 +4112,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+          break;
+ 
+       case AIR_RESOURCE_IMAGE:
++         if (!t)
++            break;
+          images[r->index] = (struct pipe_image_view){
+             .resource = t->res,
+             .format = t->res->format,
+@@ -4238,7 +4240,7 @@ unbind_stage(struct rwa_device *device, enum pipe_shader_type stage,
+    if (bound->num_views)
+       pipe->set_sampler_views(pipe, stage, 0, 0, bound->num_views, false, NULL);
+    if (bound->num_images)
+-      pipe->set_shader_images(pipe, stage, 0, 0, bound->num_images, NULL);
++      pipe->set_shader_images(pipe, stage, 0, bound->num_images, 0, NULL);
+    if (bound->num_samplers) {
+       void *none[RWA_MAX_TEXTURES] = { 0 };
+       pipe->bind_sampler_states(pipe, stage, 0, bound->num_samplers, none);
 diff --git a/tools/mesa/panfrost-darwin.patch b/tools/mesa/panfrost-darwin.patch
-index bc1c05b..51bac7e 100644
+index bc1c05b..e110ffd 100644
 --- a/tools/mesa/panfrost-darwin.patch
 +++ b/tools/mesa/panfrost-darwin.patch
 @@ -183,8 +183,8 @@
@@ -6850,7 +6907,7 @@ index bc1c05b..51bac7e 100644
  +   else {
  +      panfrost_destroy_screen(&(screen->base));
  +      return NULL;
-@@ -314,3 +316,21 @@
+@@ -314,3 +316,33 @@
   
      nir_shader *nir =
         GENX(pan_blend_create_shader)(state, src0_type, src1_type, rt);
@@ -6872,6 +6929,18 @@ index bc1c05b..51bac7e 100644
 +       if (!dev->tiler_heap)
 +          goto err_free_kmod_dev;
 +    }
++--- a/src/gallium/drivers/panfrost/pan_context.c
+++++ b/src/gallium/drivers/panfrost/pan_context.c
++@@ -272,7 +272,8 @@ panfrost_set_shader_images(struct pipe_context *pctx,
++          pipe_resource_reference(&ctx->images[shader][i].resource, NULL);
++       }
++ 
++-      ctx->image_mask[shader] &= ~(((1ull << count) - 1) << start_slot);
+++      unsigned total = count + unbind_num_trailing_slots;
+++      ctx->image_mask[shader] &= ~(((1ull << total) - 1) << start_slot);
++       return;
++    }
++ 
 diff --git a/tools/mk-jb.sh b/tools/mk-jb.sh
 index 32a7fa3..03a3145 100755
 --- a/tools/mk-jb.sh
@@ -8171,7 +8240,7 @@ index 4a8937b..1560399 100644
  	say_kept(line);
  	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
-index ed0d12f..4dd303d 100644
+index ed0d12f..58c15ec 100644
 --- a/userland/src/inject_sb.c
 +++ b/userland/src/inject_sb.c
 @@ -38,6 +38,8 @@
@@ -9374,7 +9443,7 @@ index ed0d12f..4dd303d 100644
  /*
   * Camera.app has no icon on the home screen (run 577): SpringBoard's icon model shows an icon whose app has a tag (SBAppTags: "still-camera") only when
   * the tag is in its visible tags, which come from MobileGestalt's answers (venice, arkit, any-telephony, ...), and "still-camera" is not there: this
-@@ -1606,13 +2663,241 @@ show_camera_icon(unsigned seconds)
+@@ -1606,13 +2663,271 @@ show_camera_icon(unsigned seconds)
  	});
  }
  
@@ -9542,6 +9611,35 @@ index ed0d12f..4dd303d 100644
 +	return orig_ci_init_with_opts(self, sel, opts);
 +}
 +
++static void (*orig_cml_set_pixfmt)(id self, SEL sel, unsigned long fmt);
++
++static void
++hakios_cml_set_pixfmt(id self, SEL sel, unsigned long fmt)
++{
++	/* Our 8-bit AMOLED panel has no extended-range framebuffer: clamp Apple's 550..555
++	 * (BGRA10_XR etc.) to BGRA8Unorm (80) so AegirPoster/ClockKitUI do not throw
++	 * CAMetalLayerInvalid ("unsupported extended range format"). */
++	if (fmt >= 550 && fmt <= 555) {
++		fmt = 80;
++	}
++	if (orig_cml_set_pixfmt) {
++		orig_cml_set_pixfmt(self, sel, fmt);
++	}
++}
++
++static void
++clamp_metal_layer_xr(void)
++{
++	Class cls = objc_getClass("CAMetalLayer");
++	if (cls == Nil) {
++		return;
++	}
++	Method m = class_getInstanceMethod(cls, sel_registerName("setPixelFormat:"));
++	if (m != NULL) {
++		orig_cml_set_pixfmt = (void (*)(id, SEL, unsigned long))method_setImplementation(m, (IMP)hakios_cml_set_pixfmt);
++	}
++}
++
 +/*
 + * In poster extensions (e.g. PhotosPosterProvider -> NeutrinoCore -> CILocalLight-stats),
 + * +[CIContext contextWithOptions:] without an MTLDevice falls through to CI::GLContext::init()
@@ -9550,6 +9648,7 @@ index ed0d12f..4dd303d 100644
 +static void
 +redirect_software_cicontext_to_metal(const char *name)
 +{
++	clamp_metal_layer_xr();
 +	(void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
 +	(void)dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY);
 +	id (*create_dev)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
@@ -9617,7 +9716,7 @@ index ed0d12f..4dd303d 100644
  	int token;
  
  	if (name == NULL) {
-@@ -1621,6 +2906,7 @@ hakios_springboard_init(void)
+@@ -1621,6 +2936,7 @@ hakios_springboard_init(void)
  	if (strcmp(name, "SpringBoard") != 0) {
  		static char who[64];
  
@@ -9625,7 +9724,7 @@ index ed0d12f..4dd303d 100644
  		snprintf(who, sizeof(who), " of %s", name);
  		layers_of = who;
  		if ((say_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
-@@ -1628,6 +2914,14 @@ hakios_springboard_init(void)
+@@ -1628,6 +2944,14 @@ hakios_springboard_init(void)
  		}
  		poster_log();
  		watch_for_faults();
@@ -9640,7 +9739,7 @@ index ed0d12f..4dd303d 100644
  		{
  			/* the poster's stuck main thread only with its log (poster_log=1): its lines fill the kept ones */
  			char args[1024] = "";
-@@ -1661,11 +2955,16 @@ hakios_springboard_init(void)
+@@ -1661,11 +2985,16 @@ hakios_springboard_init(void)
  	show_camera_icon(12);
  	show_camera_icon(40);
  	load_tweaks();
@@ -9657,7 +9756,7 @@ index ed0d12f..4dd303d 100644
  	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state);
  	original_set_setup_required_reason = (void (*)(id, SEL, long))replace_method("SBSetupManager",
  	    "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason);
-@@ -1674,8 +2973,24 @@ hakios_springboard_init(void)
+@@ -1674,8 +3003,24 @@ hakios_springboard_init(void)
  	plain_vibrancy();
  	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
  	    (IMP)lock_long_press);
@@ -9684,7 +9783,7 @@ index ed0d12f..4dd303d 100644
  	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
  	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
  	/*
-@@ -1767,6 +3082,8 @@ hakios_springboard_init(void)
+@@ -1767,6 +3112,8 @@ hakios_springboard_init(void)
  		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
  		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
  		battery_post_notifications();
