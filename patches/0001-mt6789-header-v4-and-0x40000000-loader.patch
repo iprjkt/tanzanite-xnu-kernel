@@ -6911,7 +6911,7 @@ index 32a7fa3..03a3145 100755
  # same way: unpacked into the prefix and written into dpkg's database, so that Sileo has them as installed. Their
  # "firmware" dependency is taken out below with the others'. (30 October: Cylinder Remade, from its GitHub repository.)
 diff --git a/userland/build.sh b/userland/build.sh
-index 2785c1d..33dde7d 100755
+index 2785c1d..d488229 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
 @@ -112,9 +112,11 @@ IOS_JOBS=${JOBS-"
@@ -6923,7 +6923,7 @@ index 2785c1d..33dde7d 100755
  # MORE_JOBS="label ...": other the system jobs added to the list for a run (the wallpaper's: com.apple.mediaserverd,
 -# which decodes HEIC -- the posters' pictures -- for every process)
 +# which decodes HEIC -- the posters' pictures -- for every process, and ImageConversionService for poster thumbnails)
-+MORE_JOBS=${MORE_JOBS-"com.apple.photos.ImageConversionService com.apple.FileProvider com.apple.FileCoordination com.apple.quicklook.ThumbnailsAgent com.apple.mobiletimerd com.apple.liveactivitiesd com.apple.uikit.eyedropperd"}
++MORE_JOBS=${MORE_JOBS-"com.apple.photos.ImageConversionService com.apple.FileProvider com.apple.FileCoordination com.apple.quicklook.ThumbnailsAgent com.apple.mobiletimerd com.apple.liveactivitiesd com.apple.uikit.eyedropperd com.apple.duetexpertd com.apple.coreduetd"}
  [ -n "$MORE_JOBS" ] && IOS_JOBS="$IOS_JOBS $MORE_JOBS"
  # DROP_JOBS="label ...": jobs left out for a run (com.apple.chronod: no widget extensions, run 326)
  for j in $DROP_JOBS; do IOS_JOBS=$(echo " $IOS_JOBS " | tr '\n\t' '  ' | sed "s/ $j / /g"); done
@@ -6933,16 +6933,27 @@ index 2785c1d..33dde7d 100755
  # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
 -INJECT=${INJECT-"/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system com.apple.WebKit.GPU
 -/hakios/lib/libhakios-sb.dylib SpringBoard
-+INJECT=${INJECT-"/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system com.apple.WebKit.GPU com.apple.WebKit.WebContent MobileSafari BlueTool Preferences bluetoothd MediaRemoteUI ClockAngel eyedropperd
-+/hakios/lib/libhakios-sb.dylib SpringBoard PosterBoard PaperBoard CollectionsPoster LegacyPoster PhotosPosterProvider GradientPosterExtension EmojiPosterExtension PridePosterExtension UnityPosterExtension WeatherPoster
++INJECT=${INJECT-"/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system com.apple.WebKit.GPU com.apple.WebKit.WebContent MobileSafari BlueTool Preferences bluetoothd MediaRemoteUI ClockAngel eyedropperd duetexpertd
++/hakios/lib/libhakios-sb.dylib SpringBoard PosterBoard PaperBoard CollectionsPoster LegacyPoster PhotosPosterProvider GradientPosterExtension EmojiPosterExtension PridePosterExtension UnityPosterExtension WeatherPoster ExtragalacticPoster AegirPoster
  /hakios/lib/libhakios-media.dylib mediaserverd
 -/hakios/lib/libhakios-app.dylib Sileo
 -/hakios/lib/libhakios-tweaks.dylib Preferences"}
-+/hakios/lib/libhakios-app.dylib Sileo MobileSlideShow Files MobileTimer Calculator MobileNotes MobileCal AppStore"}
++/hakios/lib/libhakios-app.dylib Sileo MobileSlideShow Files PhotosPicker PhotoPicker MobileTimer Calculator MobileNotes MobileCal AppStore"}
  # APPLEID=1: the Apple ID / App Store libraries of ours as well (ported from origin/AppleID). Opt-in,
  # so every other image is untouched -- like aks_keys, these change daemons (accountsd, akd, ...) that
  # must not be touched where no sign-in happens. libhakios.mad.dylib tells mobileactivationd the
-@@ -255,6 +256,10 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
+@@ -234,6 +235,10 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
+ 		$DYN -framework CoreFoundation -framework CoreGraphics -framework CoreText -o obj/font_test src/font_test.c
+ 		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -o obj/net_test src/net_test.m
+ 		$DYN -fobjc-arc -framework Foundation -framework CoreGraphics -framework ImageIO -o obj/fbgrab src/fbgrab.m
++		# import-photo: import scp-copied images into Photos (assetsd) and Files.app LocalStorage
++		$DYN -fobjc-arc -framework Foundation -framework Photos -o obj/import-photo src/import_photo.m &&
++			{ ${LDID:-python3 ../tools/adhoc-sign.py} -Ssrc/import_photo.entitlements obj/import-photo 2>/dev/null ||
++			  echo "build.sh: could not sign import-photo with Photos entitlements"; }
+ 		# (with an entitlement for "battery_test open URL", if ldid is there: src/battery_test.c)
+ 		$DYN -framework CoreFoundation -framework IOKit -lsqlite3 -o obj/battery_test src/battery_test.c &&
+ 			{ ${LDID:-ldid} -Ssrc/battery_test.entitlements obj/battery_test 2>/dev/null ||
+@@ -255,6 +260,10 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
  		# program either as the one library the kernel inserts or opened by a library of ours
  		$DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework CoreFoundation -lobjc \
  			-o obj/libhakios-tweaks.dylib src/inject_tweaks.c
@@ -6953,7 +6964,15 @@ index 2785c1d..33dde7d 100755
  		# ... and inside an application, to say what killed it (src/inject_app.c)
  		$DYN -dynamiclib -install_name /hakios/lib/libhakios-app.dylib -lobjc \
  			-o obj/libhakios-app.dylib src/inject_app.c
-@@ -434,6 +439,23 @@ with open(path, 'w') as f:
+@@ -309,6 +318,7 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
+ 	[ -f obj/metal_test ] && cp obj/metal_test root/bin/
+ 	[ -f obj/net_test ] && cp obj/net_test root/bin/
+ 	[ -f obj/fbgrab ] && cp obj/fbgrab root/bin/
++	[ -f obj/import-photo ] && cp obj/import-photo root/bin/
+ 	[ -f obj/battery_test ] && cp obj/battery_test root/bin/
+ 	[ -f obj/keychain_test ] && cp obj/keychain_test root/bin/
+ 	[ -f obj/wifipw_test ] && cp obj/wifipw_test root/bin/
+@@ -434,6 +444,23 @@ with open(path, 'w') as f:
  	[ -n "$QUIET" ] && : > root/etc/quiet
  	# the jobs the system's launchd will see (/System/Library/LaunchDaemons is a symlink to this directory)
  	cp com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
@@ -6977,7 +6996,7 @@ index 2785c1d..33dde7d 100755
  	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $SYSFILES/rootfs root/LaunchDaemons $IOS_JOBS
  fi
  # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
-@@ -452,6 +474,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
+@@ -452,6 +479,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
  		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
  	done
  fi
@@ -6991,7 +7010,7 @@ index 2785c1d..33dde7d 100755
  # the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and so not in
  # the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1; the first phone's radio,
  # connsys_step=17, without the Qualcomm phone's firmware beside it)
-@@ -507,6 +536,85 @@ for f in extensions.plist extensions.plist.sig; do
+@@ -507,6 +541,88 @@ for f in extensions.plist extensions.plist.sig; do
  	[ -f $SYSFILES/rootfs/System/Library/xpc/$f ] && cp $SYSFILES/rootfs/System/Library/xpc/$f root/xpc/
  done
  [ -d root/lib/HakiosAudio.driver ] && ln -s /hakios/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
@@ -7035,7 +7054,10 @@ index 2785c1d..33dde7d 100755
 +			-name '*-120.png' -o -name '*-128.png' -o -name '*-152.png' -o \
 +			-name '*-167.png' -o -name '*-192.png' \) -delete
 +		find "$P18_ICONS" -type f \( -name 'dark.png' -o -name 'tintable.png' \) | while IFS= read -r f; do
-+			if [ -f "${f%.png}-180.png" ]; then rm -f "$f"; fi
++			if [ -f "${f%.png}-180.png" ]; then mv -f "${f%.png}-180.png" "$f"; fi
++		done
++		find "$P18_ICONS" -type f \( -name 'dark-180.png' -o -name 'tintable-180.png' \) | while IFS= read -r f; do
++			mv -f "$f" "${f%-180.png}.png"
 +		done
 +		python3 - "$P18_ICONS" <<'PYEOF' 2>/dev/null || true
 +import os, sys
@@ -7077,7 +7099,7 @@ index 2785c1d..33dde7d 100755
  # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
  # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/hakios_image.c)
  python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs hakios=root | tail -1
-@@ -679,6 +787,8 @@ if [ -f $SYSFILES/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
+@@ -679,6 +795,8 @@ if [ -f $SYSFILES/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
  	# our audio device, where the audio server looks for such plug-ins (and for no others: Apple's are left out)
  	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
  	ln -s /hakios/lib/HakiosAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver
@@ -7175,7 +7197,7 @@ index 6fc484d..05d39b1 100644
  	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
  	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
 diff --git a/userland/src/hakiosmetal.m b/userland/src/hakiosmetal.m
-index 333f24e..fe4b8fb 100644
+index 333f24e..30b7a9b 100644
 --- a/userland/src/hakiosmetal.m
 +++ b/userland/src/hakiosmetal.m
 @@ -596,11 +596,14 @@ gpu_param(io_connect_t gpu, uint32_t which, uint64_t *value)
@@ -7193,7 +7215,31 @@ index 333f24e..fe4b8fb 100644
  - (void)hakiosCopyIn;
  - (void)hakiosCopyInNow;
  /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
-@@ -2078,6 +2081,114 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+@@ -857,6 +860,15 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 	return texture;
+ }
+ 
++static int g_allow_springboard_once;
++
++__attribute__((visibility("default")))
++void
++hakios_metal_set_allow_sb(int allow)
++{
++	g_allow_springboard_once = allow;
++}
++
+ @implementation HakiosMetalDevice
+ 
+ + (void)load
+@@ -878,6 +890,7 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+ 	 * Boot-arg sbmtl=1 gives SpringBoard the device as well.
+ 	 */
+ 	if (strcmp(getprogname(), "SpringBoard") == 0 &&
++	    !g_allow_springboard_once &&
+ 	    !(rwm_boot_arg("sbmtl=1"))) {
+ 		rw_print("no device for SpringBoard (Metal Performance Shaders would end it)\n");
+ 		/* not released: -[_MTLDevice dealloc] on an object whose -init never ran hands
+@@ -2078,6 +2091,114 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
   * CoreAnimation does not test what it gets back, so a bare nil becomes a CAMetalDrawable
   * whose -texture is nil, and the application finds out later and somewhere else.
   */
@@ -7308,7 +7354,7 @@ index 333f24e..fe4b8fb 100644
  - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
  {
  	/* the road is the core's (src/metal/import.cpp); here are Metal's descriptor and the object made */
-@@ -2103,6 +2214,10 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+@@ -2103,6 +2224,10 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
  
  	HakiosMetalTexture *made = [[HakiosMetalTexture alloc] initWithHakiosDevice:self core:core];
  
@@ -7319,7 +7365,7 @@ index 333f24e..fe4b8fb 100644
  	if (made != nil && road.kind == RWM_IMPORT_COPY_IN) {
  		[made hakiosCopyIn];   /* (now, or at -commit on the driver's thread) */
  	}
-@@ -2496,6 +2611,10 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+@@ -2496,6 +2621,10 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
  
  - (void)dealloc
  {
@@ -7330,7 +7376,7 @@ index 333f24e..fe4b8fb 100644
  	if (_core != NULL) {
  		rwm_texture_free(_core);
  	}
-@@ -2504,6 +2623,17 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
+@@ -2504,6 +2633,17 @@ rw_in_place(void *context, struct rwa_device *device, IOSurfaceRef surface, unsi
  
  - (struct rwa_texture *)mesaTexture { return rwm_texture_mesa(_core); }
  - (struct rwm_texture *)hakiosCore { return _core; }
@@ -7649,10 +7695,34 @@ index 645b859..1216cd2 100644
  	test_writable();
  	test_memory();
 diff --git a/userland/src/inject.c b/userland/src/inject.c
-index 3c667b7..853a2b4 100644
+index 3c667b7..aa3ada2 100644
 --- a/userland/src/inject.c
 +++ b/userland/src/inject.c
-@@ -3060,6 +3060,174 @@ bluetool_serves(void)
+@@ -35,6 +35,7 @@
+ #include <libkern/OSCacheControl.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <libkern/OSCacheControl.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <notify.h>
+@@ -2933,6 +2934,15 @@ preferences_log_watched(const char *format, const uint8_t *buf, uint32_t size)
+ 		snprintf(line, sizeof(line), "hakios: Preferences log: %.220s%s", format, text);
+ 		(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strnlen(line, sizeof(line)));
+ 	}
++	if (strcasestr(format, "poster") != NULL || strcasestr(format, "wallpaper") != NULL ||
++	    strcasestr(format, "modal") != NULL || strcasestr(format, "PRUI") != NULL ||
++	    strcasestr(format, "FBScene") != NULL || strcasestr(format, "workspace") != NULL) {
++		FILE *fp = fopen("/tmp/prefs_wall.log", "a");
++		if (fp != NULL) {
++			fprintf(fp, "os_log: %.240s\n", format);
++			fclose(fp);
++		}
++	}
+ }
+ 
+ #define OS_LOG_WATCHED(name, how)                                                                              \
+@@ -3060,6 +3070,265 @@ bluetool_serves(void)
  	dispatch_main();
  }
  
@@ -7735,10 +7805,101 @@ index 3c667b7..853a2b4 100644
 +	}
 +}
 +
++static int pref_prui_hooked;
++static void (*orig_prui_present)(id self, SEL sel, id ws);
++static void (*orig_prui_cfg)(id self, SEL sel, id win);
++static void (*orig_prui_act)(id self, SEL sel, id scene);
++static void (*orig_prui_deact)(id self, SEL sel, id scene, id err);
++
++static void
++prefs_wall_log(const char *fmt, ...)
++{
++	FILE *fp = fopen("/tmp/prefs_wall.log", "a");
++	if (fp == NULL) {
++		return;
++	}
++	va_list ap;
++	va_start(ap, fmt);
++	vfprintf(fp, fmt, ap);
++	fputc('\n', fp);
++	va_end(ap);
++	fclose(fp);
++}
++
++static const char *
++obj_desc(id obj)
++{
++	if (obj == NULL) {
++		return "nil";
++	}
++	id d = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("description"));
++	return d ? ((const char *(*)(id, SEL))objc_msgSend)(d, sel_registerName("UTF8String")) : "?";
++}
++
++static void
++hakios_prui_present(id self, SEL sel, id ws)
++{
++	prefs_wall_log("PRUIModalController presentFromWindowScene: self=%p ws=%s", self, obj_desc(ws));
++	orig_prui_present(self, sel, ws);
++}
++
++static void
++hakios_prui_cfg(id self, SEL sel, id win)
++{
++	prefs_wall_log("PRUIModalRemoteVC _configureSceneIfNeededWithParentWindow: self=%p win=%s", self, obj_desc(win));
++	orig_prui_cfg(self, sel, win);
++}
++
++static void
++hakios_prui_act(id self, SEL sel, id scene)
++{
++	prefs_wall_log("PRUIModalRemoteVC sceneDidActivate: %s", obj_desc(scene));
++	orig_prui_act(self, sel, scene);
++}
++
++static void
++hakios_prui_deact(id self, SEL sel, id scene, id err)
++{
++	prefs_wall_log("PRUIModalRemoteVC sceneDidDeactivate: scene=%s err=%s", obj_desc(scene), obj_desc(err));
++	orig_prui_deact(self, sel, scene, err);
++}
++
++static void
++pref_try_hook_prui(void)
++{
++	if (pref_prui_hooked) {
++		return;
++	}
++	Class mc = objc_getClass("PRUIModalController");
++	Class rvc = objc_getClass("PRUIModalRemoteViewController");
++	if (mc == Nil || rvc == Nil) {
++		return;
++	}
++	Method m1 = class_getInstanceMethod(mc, sel_registerName("presentFromWindowScene:"));
++	if (m1 != NULL) {
++		orig_prui_present = (void (*)(id, SEL, id))method_setImplementation(m1, (IMP)hakios_prui_present);
++	}
++	Method m2 = class_getInstanceMethod(rvc, sel_registerName("_configureSceneIfNeededWithParentWindow:"));
++	if (m2 != NULL) {
++		orig_prui_cfg = (void (*)(id, SEL, id))method_setImplementation(m2, (IMP)hakios_prui_cfg);
++	}
++	Method m3 = class_getInstanceMethod(rvc, sel_registerName("sceneDidActivate:"));
++	if (m3 != NULL) {
++		orig_prui_act = (void (*)(id, SEL, id))method_setImplementation(m3, (IMP)hakios_prui_act);
++	}
++	Method m4 = class_getInstanceMethod(rvc, sel_registerName("sceneDidDeactivate:withError:"));
++	if (m4 != NULL) {
++		orig_prui_deact = (void (*)(id, SEL, id, id))method_setImplementation(m4, (IMP)hakios_prui_deact);
++	}
++	pref_prui_hooked = 1;
++	prefs_wall_log("hooked PRUIModalController + PRUIModalRemoteViewController in Preferences[%d]", getpid());
++}
++
 +static void
 +pref_image_added(__unused const struct mach_header *mh, __unused intptr_t vmaddr_slide)
 +{
 +	pref_try_hook_wk();
++	pref_try_hook_prui();
 +}
 +
 +/*
@@ -7780,8 +7941,8 @@ index 3c667b7..853a2b4 100644
 +		return;
 +	}
 +	hakios_rect_t f = ((hakios_rect_t (*)(id, SEL))objc_msgSend)(fg, sel_registerName("frame"));
-+	if (f.y < 14.0) {
-+		f.y = 22.0;
++	if (f.y < 12.0) {
++		f.y = 16.0;
 +		((void (*)(id, SEL, hakios_rect_t))objc_msgSend)(fg, sel_registerName("setFrame:"), f);
 +	}
 +}
@@ -7827,7 +7988,7 @@ index 3c667b7..853a2b4 100644
  __attribute__((constructor))
  static void
  hakios_init(void)
-@@ -3138,16 +3306,38 @@ hakios_init(void)
+@@ -3138,16 +3407,58 @@ hakios_init(void)
  		(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strnlen(line, sizeof(line)));
  	} else if (strcmp(name, "Preferences") == 0) {
  		in_preferences = true;           /* Settings: its XPC to bluetoothd is said (Bluetooth pane, run 732) */
@@ -7835,7 +7996,8 @@ index 3c667b7..853a2b4 100644
 +		disable_metal_in_process(name);
 +		fix_dynamic_island_statusbar();
 +		pref_try_hook_wk();
-+		if (!pref_wk_hooked) {
++		pref_try_hook_prui();
++		if (!pref_wk_hooked || !pref_prui_hooked) {
 +			_dyld_register_func_for_add_image(pref_image_added);
 +		}
 +		if (access("/var/jb/usr/lib/TweakInject", F_OK) == 0 &&
@@ -7847,6 +8009,25 @@ index 3c667b7..853a2b4 100644
  	} else if (strcmp(name, "BlueTool") == 0) {
  		bluetool_serves();
 -	} else if (strcmp(name, "com.apple.WebKit.GPU") == 0) {
++	} else if (strcmp(name, "duetexpertd") == 0) {
++		/*
++		 * duetexpertd serves com.apple.proactive.FaceSuggestions.xpc for PosterBoard's
++		 * "Add New Wallpaper" gallery. On startup it calls ATXEnableMobileAssetDataVault()
++		 * which traps (SIGTRAP) when mobileassetd is absent. Short-circuit that helper to
++		 * a plain ret so ATXFaceSuggestionServer stays alive and populates all gallery sections.
++		 */
++		void *api = dlopen("/System/Library/PrivateFrameworks/AppPredictionInternal.framework/AppPredictionInternal", RTLD_NOW);
++		void *fn = api ? dlsym(api, "ATXEnableMobileAssetDataVault") : NULL;
++		if (fn != NULL) {
++			vm_address_t page = (vm_address_t)fn & ~(vm_address_t)(vm_page_size - 1);
++			if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
++			    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
++				*(uint32_t *)fn = 0xd65f03c0u; /* ret */
++				sys_icache_invalidate(fn, 4);
++				(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
++				say("hakios: duetexpertd: bypassed ATXEnableMobileAssetDataVault\n");
++			}
++		}
 +	} else if (strcmp(name, "com.apple.WebKit.GPU") == 0 ||
 +	    strcmp(name, "com.apple.WebKit.WebContent") == 0 ||
 +	    strcmp(name, "MobileSafari") == 0 ||
@@ -7870,7 +8051,7 @@ index 3c667b7..853a2b4 100644
  		/*
  		 * Any other app we are injected into (Preferences for the Apple ID 2FA sheet, the App Store):
 diff --git a/userland/src/inject_app.c b/userland/src/inject_app.c
-index 4a8937b..e3ee3e8 100644
+index 4a8937b..1560399 100644
 --- a/userland/src/inject_app.c
 +++ b/userland/src/inject_app.c
 @@ -348,6 +348,83 @@ watch(const char *name, const char *selector, IMP ours, void *theirs)
@@ -7910,8 +8091,8 @@ index 4a8937b..e3ee3e8 100644
 +		return;
 +	}
 +	hakios_rect_t f = ((hakios_rect_t (*)(id, SEL))objc_msgSend)(fg, sel_registerName("frame"));
-+	if (f.y < 14.0) {
-+		f.y = 22.0;
++	if (f.y < 12.0) {
++		f.y = 16.0;
 +		((void (*)(id, SEL, hakios_rect_t))objc_msgSend)(fg, sel_registerName("setFrame:"), f);
 +	}
 +}
@@ -7969,18 +8150,19 @@ index 4a8937b..e3ee3e8 100644
  	say_kept(line);
  	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
-index ed0d12f..86923c7 100644
+index ed0d12f..d45209b 100644
 --- a/userland/src/inject_sb.c
 +++ b/userland/src/inject_sb.c
-@@ -38,6 +38,7 @@
+@@ -38,6 +38,8 @@
  #include <fcntl.h>
  #include <mach/mach.h>
  #include <mach/mach_time.h>
 +#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
  #include <notify.h>
  #include <pthread.h>
  #include <objc/message.h>
-@@ -229,6 +230,307 @@ snapshot_output_format(__unused id self, __unused SEL selector, __unused id snap
+@@ -229,6 +231,307 @@ snapshot_output_format(__unused id self, __unused SEL selector, __unused id snap
  	return getenv("HAKIOS_SNAPSHOT_JPEG") != NULL ? SNAPSHOT_FORMAT_JPEG : SNAPSHOT_FORMAT_PNG;
  }
  
@@ -8288,7 +8470,7 @@ index ed0d12f..86923c7 100644
  /* ---- battery state from hakios's Qualcomm charger stack ----------------------------------------- */
  
  /*
-@@ -534,24 +836,26 @@ unlock(void)
+@@ -534,24 +837,26 @@ unlock(void)
  }
  
  /*
@@ -8328,7 +8510,7 @@ index ed0d12f..86923c7 100644
  	}
  	return NO;
  }
-@@ -874,6 +1178,27 @@ layers(void)
+@@ -874,6 +1179,27 @@ layers(void)
   */
  static void keep_line(const char *format, ...) __printflike(1, 2);
  
@@ -8356,7 +8538,7 @@ index ed0d12f..86923c7 100644
  static Class (*original_provider_for_screen)(id self, SEL selector, id screen, id info);
  
  static Class
-@@ -881,18 +1206,492 @@ provider_for_screen(id self, SEL selector, id screen, id info)
+@@ -881,18 +1207,518 @@ provider_for_screen(id self, SEL selector, id screen, id info)
  {
  	static int said;
  	Class answer = original_provider_for_screen(self, selector, screen, info);
@@ -8404,8 +8586,8 @@ index ed0d12f..86923c7 100644
 +		return;
 +	}
 +	sb_rect_t f = SEND(sb_rect_t, fg, "frame");
-+	if (f.y < 14.0) {
-+		f.y = 22.0;
++	if (f.y < 12.0) {
++		f.y = 16.0;
 +		SEND1(void, fg, "setFrame:", sb_rect_t, f);
 +	}
 +}
@@ -8671,6 +8853,7 @@ index ed0d12f..86923c7 100644
 +static void (*orig_container_layout)(id self, SEL selector);
 +static void (*orig_sa_win_layout)(id self, SEL selector);
 +static void (*orig_curtain_vc_layout)(id self, SEL selector);
++static double di_y_offset;
 +
 +static void
 +round_aperture_layer(id layer, sb_rect_t b)
@@ -8700,9 +8883,24 @@ index ed0d12f..86923c7 100644
 +	if (view == NULL || depth > 8) {
 +		return;
 +	}
-+	sb_rect_t b = SEND(sb_rect_t, view, "bounds");
-+	id layer = SEND(id, view, "layer");
-+	round_aperture_layer(layer, b);
++	/*
++	 * Only round outer aperture capsule / curtain / background / container views.
++	 * Rounding arbitrary UIView content subviews (such as SBPowerAlertElement's
++	 * trailing battery container, whose "74%" label overflows its left edge with
++	 * clipsToBounds=NO) forces masksToBounds=YES and clips the percentage digits!
++	 */
++	const char *cls = object_getClassName(view);
++	if (cls != NULL && (strstr(cls, "Curtain") != NULL ||
++	    strstr(cls, "ContainerView") != NULL ||
++	    strstr(cls, "Background") != NULL ||
++	    strstr(cls, "KeyLine") != NULL ||
++	    strstr(cls, "Platter") != NULL ||
++	    strstr(cls, "Shadow") != NULL ||
++	    strstr(cls, "ApertureWindow") != NULL)) {
++		sb_rect_t b = SEND(sb_rect_t, view, "bounds");
++		id layer = SEND(id, view, "layer");
++		round_aperture_layer(layer, b);
++	}
 +	id subs = SEND(id, view, "subviews");
 +	long n = subs ? SEND(long, subs, "count") : 0;
 +	for (long i = 0; i < n; i++) {
@@ -8743,7 +8941,15 @@ index ed0d12f..86923c7 100644
 +	if (orig_curtain_vc_layout) {
 +		orig_curtain_vc_layout(self, selector);
 +	}
-+	round_aperture_tree(SEND(id, self, "view"), 0);
++	id view = SEND(id, self, "view");
++	if (view != NULL && di_y_offset != 0.0) {
++		sb_rect_t frame = SEND(sb_rect_t, view, "frame");
++		if (frame.y != di_y_offset) {
++			frame.y = di_y_offset;
++			SEND1(void, view, "setFrame:", sb_rect_t, frame);
++		}
++	}
++	round_aperture_tree(view, 0);
 +}
 +
 +static void
@@ -8798,7 +9004,6 @@ index ed0d12f..86923c7 100644
 +}
 +
 +static void (*orig_sa_view_did_layout)(id self, SEL selector);
-+static double di_y_offset;
 +
 +static void
 +hakios_sa_view_did_layout(id self, SEL selector)
@@ -8825,14 +9030,17 @@ index ed0d12f..86923c7 100644
 +	size_t size = sizeof(args) - 1;
 +	const char *at;
 +
-+	if (!dynamic_island_enabled() || sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
++	if (!dynamic_island_enabled()) {
 +		return;
 +	}
-+	at = strstr(args, "dynamic_island_y=");
-+	if (at == NULL || (at != args && at[-1] != ' ')) {
-+		return;
++	/* Default -6 pt (-18 px) aligns the pill squarely over tanzanite's punch-hole camera;
++	 * explicit boot-arg dynamic_island_y=<N> (including 0) overrides it. */
++	di_y_offset = -6.0;
++	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
++	    (at = strstr(args, "dynamic_island_y=")) != NULL &&
++	    (at == args || at[-1] == ' ')) {
++		di_y_offset = (double)strtol(at + 17, NULL, 10);
 +	}
-+	di_y_offset = (double)strtol(at + 17, NULL, 10);
 +	if (di_y_offset == 0.0) {
 +		return;
 +	}
@@ -8853,7 +9061,164 @@ index ed0d12f..86923c7 100644
  static void
  status_bar_provider(void)
  {
-@@ -1540,26 +2339,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
+@@ -1186,6 +2012,156 @@ load_tweaks(void)
+ 	(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strlen(line));     /* (kept whole for the host) */
+ }
+ 
++/*
++ * Palette18's P18IconRenderer calls MTLCreateSystemDefaultDevice() to create a CIContext for
++ * rendering Dark and Tinted Home Screen icons. HakiosMetalDevice intentionally returns nil to
++ * SpringBoard globally so SiriUIActivation (MPSImage) never aborts at MPSKernel.mm:95.
++ * Once SpringBoard enters its run loop (outside dyld initializers), allow MTLCreateSystemDefaultDevice()
++ * to run Apple's full MTLAddDevice() registration once so _MTLDevice's 64-field limits table is
++ * populated, retain that device exclusively for Palette18.dylib's rebound GOT slot, and immediately
++ * clear Metal's global _deviceArray so SiriUIActivation and QuartzCore continue receiving nil.
++ */
++extern id objc_retain(id);
++static pthread_mutex_t g_p18_mtl_lock = PTHREAD_MUTEX_INITIALIZER;
++static id g_palette18_mtl_device;
++static void *g_orig_mtl_create;
++
++static id
++init_palette18_mtl_device(void)
++{
++	pthread_mutex_lock(&g_p18_mtl_lock);
++	if (g_palette18_mtl_device != nil) {
++		id ret = objc_retain(g_palette18_mtl_device);
++		pthread_mutex_unlock(&g_p18_mtl_lock);
++		return ret;
++	}
++
++	size_t clen = 0;
++	const void *cache = _dyld_get_shared_cache_range(&clen);
++	if (cache == NULL) {
++		pthread_mutex_unlock(&g_p18_mtl_lock);
++		return nil;
++	}
++	uintptr_t cslide = (uintptr_t)cache - CACHE_BASE;
++	void *mtl_add = (void *)(0x181a1875cUL + cslide); /* Metal.framework MTLAddDevice (20F66) */
++	Dl_info dli;
++	if (dladdr(mtl_add, &dli) == 0 || dli.dli_sname == NULL || strcmp(dli.dli_sname, "MTLAddDevice") != 0) {
++		keep_line("hakios: Palette18: MTLAddDevice symbol mismatch (%s)", dli.dli_sname ? dli.dli_sname : "none");
++		pthread_mutex_unlock(&g_p18_mtl_lock);
++		return nil;
++	}
++
++	io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("IOAcceleratorES"));
++	if (svc == IO_OBJECT_NULL) {
++		pthread_mutex_unlock(&g_p18_mtl_lock);
++		return nil;
++	}
++	(void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
++	void *hm = dlopen("/hakios/lib/HakiosMetal.bundle/HakiosMetal", RTLD_NOW);
++	void (*set_allow)(int) = hm ? (void (*)(int))dlsym(hm, "hakios_metal_set_allow_sb") : NULL;
++	Class devCls = objc_getClass("HakiosMetalDevice");
++	if (set_allow == NULL || devCls == Nil) {
++		IOObjectRelease(svc);
++		pthread_mutex_unlock(&g_p18_mtl_lock);
++		return nil;
++	}
++
++	/* Ensure Metal's global _deviceArray is allocated before calling MTLAddDevice */
++	id (*orig_create)(void) = (id (*)(void))g_orig_mtl_create;
++	if (orig_create != NULL) {
++		(void)orig_create();
++	}
++
++	set_allow(1);
++	id alloced = ((id (*)(id, SEL))objc_msgSend)((id)devCls, sel_registerName("alloc"));
++	id dev = ((id (*)(id, SEL, unsigned int))objc_msgSend)(alloced, sel_registerName("initWithAcceleratorPort:"), svc);
++	set_allow(0);
++	IOObjectRelease(svc);
++	if (dev == nil) {
++		pthread_mutex_unlock(&g_p18_mtl_lock);
++		return nil;
++	}
++
++	/* Populate _MTLDevice's 64-field limits table via Apple's MTLAddDevice(), then immediately
++	 * remove it from Metal's global _deviceArray so SiriUIActivation / QuartzCore keep getting nil. */
++	((void (*)(id))mtl_add)(dev);
++	id *slot = (id *)(0x1e1efe9a0UL + cslide);
++	id arr = *slot;
++	if (arr != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(arr, sel_registerName("isKindOfClass:"),
++	    objc_getClass("NSMutableArray"))) {
++		((void (*)(id, SEL))objc_msgSend)(arr, sel_registerName("removeAllObjects"));
++	}
++	g_palette18_mtl_device = dev; /* holds +1 ref from alloc/init */
++	keep_line("hakios: Palette18: registered dedicated HakiosMetalDevice (%p) via MTLAddDevice",
++	    (void *)g_palette18_mtl_device);
++	id ret = objc_retain(g_palette18_mtl_device);
++	pthread_mutex_unlock(&g_p18_mtl_lock);
++	return ret;
++}
++
++static id
++hakios_palette18_mtl_device(void)
++{
++	/* MTLCreateSystemDefaultDevice follows the Create Rule (+1 retained). */
++	return init_palette18_mtl_device();
++}
++
++static void
++rebind_palette18_mtl(void)
++{
++	(void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
++	g_orig_mtl_create = dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++	if (g_orig_mtl_create == NULL) {
++		return;
++	}
++	uint32_t count = _dyld_image_count();
++	for (uint32_t i = 0; i < count; i++) {
++		const char *iname = _dyld_get_image_name(i);
++		if (iname == NULL || strstr(iname, "Palette18.dylib") == NULL) {
++			continue;
++		}
++		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
++		intptr_t img_slide = _dyld_get_image_vmaddr_slide(i);
++		if (mh == NULL || mh->magic != MH_MAGIC_64) {
++			continue;
++		}
++		const uint8_t *cmdp = (const uint8_t *)(mh + 1);
++		for (uint32_t c = 0; c < mh->ncmds; c++) {
++			const struct load_command *lc = (const struct load_command *)cmdp;
++			if (lc->cmd == LC_SEGMENT_64) {
++				const struct segment_command_64 *seg = (const struct segment_command_64 *)cmdp;
++				if (strncmp(seg->segname, "__DATA", 6) == 0) {
++					const struct section_64 *secs = (const struct section_64 *)(seg + 1);
++					for (uint32_t s = 0; s < seg->nsects; s++) {
++						if (strcmp(secs[s].sectname, "__got") != 0 &&
++						    strcmp(secs[s].sectname, "__auth_got") != 0 &&
++						    strcmp(secs[s].sectname, "__la_symbol_ptr") != 0) {
++							continue;
++						}
++						void **ptrs = (void **)((uintptr_t)secs[s].addr + (uintptr_t)img_slide);
++						size_t nptrs = (size_t)(secs[s].size / sizeof(void *));
++						for (size_t k = 0; k < nptrs; k++) {
++							if (ptrs[k] == g_orig_mtl_create) {
++								vm_address_t page = (vm_address_t)&ptrs[k] & ~(vm_address_t)(vm_page_size - 1);
++								kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
++								    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
++								if (kr == KERN_SUCCESS) {
++									ptrs[k] = (void *)&hakios_palette18_mtl_device;
++									(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
++									keep_line("hakios: Palette18: rebound MTLCreateSystemDefaultDevice in %.16s,%.16s",
++									    seg->segname, secs[s].sectname);
++									return;
++								}
++							}
++						}
++					}
++				}
++			}
++			cmdp += lc->cmdsize;
++		}
++	}
++}
++
+ /*
+  * Where SpringBoard dies, when it does: the program counter, the link register and the return
+  * addresses up the frame-pointer chain, all unslid, so that a crash in the shared cache can be
+@@ -1540,26 +2516,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
  	return YES;
  }
  
@@ -8909,7 +9274,7 @@ index ed0d12f..86923c7 100644
  /*
   * Camera.app has no icon on the home screen (run 577): SpringBoard's icon model shows an icon whose app has a tag (SBAppTags: "still-camera") only when
   * the tag is in its visible tags, which come from MobileGestalt's answers (venice, arkit, any-telephony, ...), and "still-camera" is not there: this
-@@ -1606,13 +2426,107 @@ show_camera_icon(unsigned seconds)
+@@ -1606,13 +2603,241 @@ show_camera_icon(unsigned seconds)
  	});
  }
  
@@ -9007,6 +9372,140 @@ index ed0d12f..86923c7 100644
 +	sync_root_scene_presentation_view(self);
 +}
 +
++extern void objc_release(id);
++static id (*orig_ci_ctx_with_opts)(id self, SEL sel, id opts);
++static id (*orig_ci_init_with_opts)(id self, SEL sel, id opts);
++static id ci_shared_mtl_device;
++static _Thread_local int ci_redirect_depth;
++
++static id
++ci_clean_options_no_sw(id opts)
++{
++	id dict = NULL;
++	Class md = objc_getClass("NSMutableDictionary");
++	Class ns = objc_getClass("NSString");
++	if (md == Nil || ns == Nil) {
++		return NULL;
++	}
++	if (opts != NULL) {
++		dict = SEND(id, opts, "mutableCopy");
++	} else {
++		dict = SEND(id, (id)md, "new");
++	}
++	if (dict != NULL) {
++		id key = SEND1(id, (id)ns, "stringWithUTF8String:", const char *, "use_software_renderer");
++		if (key != NULL) {
++			SEND1(void, dict, "removeObjectForKey:", id, key);
++		}
++	}
++	return dict;
++}
++
++static id
++hakios_ci_context_with_options(id self, SEL sel, id opts)
++{
++	if (ci_redirect_depth == 0 && ci_shared_mtl_device != NULL) {
++		ci_redirect_depth++;
++		id clean = ci_clean_options_no_sw(opts);
++		id res = ((id (*)(id, SEL, id, id))objc_msgSend)(
++		    self, sel_registerName("contextWithMTLDevice:options:"), ci_shared_mtl_device, clean);
++		if (clean != NULL) {
++			objc_release(clean);
++		}
++		ci_redirect_depth--;
++		if (res != NULL) {
++			return res;
++		}
++	}
++	return orig_ci_ctx_with_opts(self, sel, opts);
++}
++
++static id
++hakios_ci_init_with_options(id self, SEL sel, id opts)
++{
++	if (ci_redirect_depth == 0 && ci_shared_mtl_device != NULL) {
++		ci_redirect_depth++;
++		id clean = ci_clean_options_no_sw(opts);
++		Class cls = object_getClass(self);
++		id res = ((id (*)(id, SEL, id, id))objc_msgSend)(
++		    (id)cls, sel_registerName("contextWithMTLDevice:options:"), ci_shared_mtl_device, clean);
++		if (clean != NULL) {
++			objc_release(clean);
++		}
++		ci_redirect_depth--;
++		if (res != NULL) {
++			objc_retain(res);
++			objc_release(self);
++			return res;
++		}
++	}
++	return orig_ci_init_with_opts(self, sel, opts);
++}
++
++/*
++ * In poster extensions (e.g. PhotosPosterProvider -> NeutrinoCore -> CILocalLight-stats),
++ * +[CIContext contextWithOptions:] without an MTLDevice falls through to CI::GLContext::init()
++ * and jumps to NULL on HakiOS. Redirect default/software CIContext creation to the Metal device.
++ */
++static void
++redirect_software_cicontext_to_metal(const char *name)
++{
++	(void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
++	(void)dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY);
++	id (*create_dev)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++	if (create_dev == NULL) {
++		return;
++	}
++	id dev = create_dev();
++	if (dev == NULL) {
++		return;
++	}
++	Class ci = objc_getClass("CIContext");
++	if (ci == Nil) {
++		return;
++	}
++	ci_shared_mtl_device = objc_retain(dev);
++	Method m1 = class_getClassMethod(ci, sel_registerName("contextWithOptions:"));
++	if (m1 != NULL) {
++		orig_ci_ctx_with_opts = (id (*)(id, SEL, id))method_setImplementation(m1, (IMP)hakios_ci_context_with_options);
++	}
++	Method m2 = class_getInstanceMethod(ci, sel_registerName("initWithOptions:"));
++	if (m2 != NULL) {
++		orig_ci_init_with_opts = (id (*)(id, SEL, id))method_setImplementation(m2, (IMP)hakios_ci_init_with_options);
++	}
++	say("hakios: %s[%d]: redirected CIContext(options) -> Metal\n", name, getpid());
++}
++
++static void (*orig_pb_modal_connect)(id self, SEL sel, id scene, id session, id opts);
++
++static void
++hakios_pb_modal_connect(id self, SEL sel, id scene, id session, id opts)
++{
++	FILE *fp = fopen("/tmp/pb_modal.log", "a");
++	if (fp != NULL) {
++		id role = session ? SEND(id, session, "role") : NULL;
++		const char *rs = role ? SEND(const char *, role, "UTF8String") : "nil";
++		fprintf(fp, "PosterBoard[%d] modal scene willConnect role=%s scene=%p\n", getpid(), rs ? rs : "nil", scene);
++		fclose(fp);
++	}
++	if (orig_pb_modal_connect) {
++		orig_pb_modal_connect(self, sel, scene, session, opts);
++	}
++}
++
++static void
++watch_posterboard_modal(void)
++{
++	Class cls = objc_getClass("PBFModalSceneDelegate");
++	if (cls == Nil) {
++		return;
++	}
++	Method m = class_getInstanceMethod(cls, sel_registerName("scene:willConnectToSession:options:"));
++	if (m != NULL) {
++		orig_pb_modal_connect = (void (*)(id, SEL, id, id, id))method_setImplementation(m, (IMP)hakios_pb_modal_connect);
++	}
++}
++
  __attribute__((constructor))
  static void
  hakios_springboard_init(void)
@@ -9018,17 +9517,28 @@ index ed0d12f..86923c7 100644
  	int token;
  
  	if (name == NULL) {
-@@ -1628,6 +2542,9 @@ hakios_springboard_init(void)
+@@ -1628,6 +2853,14 @@ hakios_springboard_init(void)
  		}
  		poster_log();
  		watch_for_faults();
 +		if (strcmp(name, "PosterBoard") == 0 || strcmp(name, "PaperBoard") == 0) {
 +			disable_metal_in_poster_host(name);
++			if (strcmp(name, "PosterBoard") == 0) {
++				watch_posterboard_modal();
++			}
++		} else {
++			redirect_software_cicontext_to_metal(name);
 +		}
  		{
  			/* the poster's stuck main thread only with its log (poster_log=1): its lines fill the kept ones */
  			char args[1024] = "";
-@@ -1666,6 +2583,10 @@ hakios_springboard_init(void)
+@@ -1661,11 +2894,16 @@ hakios_springboard_init(void)
+ 	show_camera_icon(12);
+ 	show_camera_icon(40);
+ 	load_tweaks();
++	rebind_palette18_mtl();
+ 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+ 	watch_for_faults();
  	watch_for_hangs();
  	profile_if_asked();
  	wallpaper_any_screen_class();
@@ -9039,7 +9549,7 @@ index ed0d12f..86923c7 100644
  	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state);
  	original_set_setup_required_reason = (void (*)(id, SEL, long))replace_method("SBSetupManager",
  	    "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason);
-@@ -1674,8 +2595,24 @@ hakios_springboard_init(void)
+@@ -1674,8 +2912,24 @@ hakios_springboard_init(void)
  	plain_vibrancy();
  	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
  	    (IMP)lock_long_press);
@@ -9066,7 +9576,7 @@ index ed0d12f..86923c7 100644
  	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
  	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
  	/*
-@@ -1767,6 +2704,8 @@ hakios_springboard_init(void)
+@@ -1767,6 +3021,8 @@ hakios_springboard_init(void)
  		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
  		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
  		battery_post_notifications();
@@ -9075,6 +9585,352 @@ index ed0d12f..86923c7 100644
  	});
  	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
  		unlock();
+diff --git a/userland/src/metal/compute.cpp b/userland/src/metal/compute.cpp
+index a0f35d7..6ebfd21 100644
+--- a/userland/src/metal/compute.cpp
++++ b/userland/src/metal/compute.cpp
+@@ -112,8 +112,17 @@ rwm_compute_dispatch(struct rwm_compute_state *s, const unsigned long groups[3],
+ 	}
+ 	d->texture_count = s->texture_count;
+ 	for (unsigned i = 0; i < s->texture_count; i++) {
+-		d->textures[i] = s->textures[i].core != nullptr ? rwm_texture_mesa(s->textures[i].core) : nullptr;
++		struct rwm_texture *core = s->textures[i].core;
++		d->textures[i] = core != nullptr ? rwm_texture_mesa(core) : nullptr;
+ 		rwm_work_keep(w, s->textures[i].object);
++		if (core != nullptr) {
++			if (w->copy_in_count < RWM_MAX_BUFFERS + 1) {
++				w->copy_in[w->copy_in_count++] = core;
++			}
++			if (rwm_texture_has_surface(core) && w->target_count < 8) {
++				w->targets[w->target_count++] = core;
++			}
++		}
+ 	}
+ 	d->sampler_count = s->sampler_count;
+ 	for (unsigned i = 0; i < s->sampler_count; i++) {
+diff --git a/userland/src/metal/import.cpp b/userland/src/metal/import.cpp
+index a9fb818..bd24a63 100644
+--- a/userland/src/metal/import.cpp
++++ b/userland/src/metal/import.cpp
+@@ -133,7 +133,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+ 			struct rwm_texture *copy = rwm_texture_new(own, &rgba);
+ 
+ 			if (copy != nullptr) {
+-				rwm_texture_copy_in_from(copy, s, true);
++				rwm_texture_copy_in_from(copy, s, true, 0);
+ 				road->kind = RWM_IMPORT_COPY_IN;
+ 			}
+ 			return copy;
+@@ -150,11 +150,15 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+ 		snprintf(line, sizeof(line), "!rwm ycbcr: no RGBA8 texture: %s", why2);
+ 		say(line);
+ 	}
+-	/* read and never drawn into (MTLTextureUsageRenderTarget, 0x4, not asked for): copied in */
+-	if (texture == nullptr && plane == 0 && !(shape.usage & 0x4) && IOSurfaceGetPlaneCount(s) <= 1 &&
++	/* read and never drawn into (MTLTextureUsageRenderTarget, 0x4, not asked for): copied in,
++	 * including individual planes (plane 0 R8 / plane 1 RG8) of biplanar YCbCr IOSurfaces for
++	 * CVMetalTextureCache / PhotosPicker / CoreImage */
++	const size_t surface_planes = IOSurfaceGetPlaneCount(s);
++	const bool plane_ok = (surface_planes <= 1 && plane == 0) || (surface_planes > 1 && plane < surface_planes);
++	if (texture == nullptr && plane_ok && !(shape.usage & 0x4) &&
+ 	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
+-	     shape.pixel_format == 30 || shape.pixel_format == 10) && air->texture_create != nullptr &&
+-	    air->texture_write != nullptr) {
++	     shape.pixel_format == 71 || shape.pixel_format == 30 || shape.pixel_format == 10) &&
++	    air->texture_create != nullptr && air->texture_write != nullptr) {
+ 		char why2[256] = { 0 };
+ 		struct rwa_texture *own = air->texture_create(device, &shape, why2, sizeof(why2));
+ 
+@@ -162,7 +166,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+ 			struct rwm_texture *copy = rwm_texture_new(own, &shape);
+ 
+ 			if (copy != nullptr) {
+-				rwm_texture_copy_in_from(copy, s, false);
++				rwm_texture_copy_in_from(copy, s, false, plane);
+ 				road->kind = RWM_IMPORT_COPY_IN;
+ 			}
+ 			return copy;
+@@ -174,8 +178,10 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+ 			rwm_print("no texture to copy a surface into: %s\n", why2);
+ 		}
+ 	}
+-	if (texture == nullptr && plane == 0 && shape.pixel_format == 80 && air->texture_create != nullptr &&
+-	    air->texture_read != nullptr) {
++	if (texture == nullptr && plane == 0 && surface_planes <= 1 &&
++	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
++	     shape.pixel_format == 71) &&
++	    air->texture_create != nullptr && air->texture_read != nullptr) {
+ 		char why2[256] = { 0 };
+ 
+ 		texture = air->texture_create(device, &shape, why2, sizeof(why2));
+@@ -193,6 +199,9 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+ 				say(line);
+ 			}
+ 			if (copy != nullptr) {
++				if ((shape.usage & 0x1) && air->texture_write != nullptr) {
++					rwm_texture_copy_in_from(copy, s, false, 0);
++				}
+ 				rwm_texture_copy_back_to(copy, s);
+ 				road->kind = RWM_IMPORT_COPY_BACK;
+ 			}
+diff --git a/userland/src/metal/run.cpp b/userland/src/metal/run.cpp
+index 73dca3b..f4c896b 100644
+--- a/userland/src/metal/run.cpp
++++ b/userland/src/metal/run.cpp
+@@ -135,6 +135,7 @@ rwm_run_works(struct rwa_device *device, struct rwm_work *const *works, unsigned
+ 				rwm_print("the dispatch failed: %s\n", why);
+ 				return RWM_RUN_DISPATCH_FAILED;
+ 			}
++			note_drawn(w, drawn, ndrawn, sizeof(drawn) / sizeof(drawn[0]));
+ 			break;
+ 		}
+ 	}
+diff --git a/userland/src/metal/rwm.h b/userland/src/metal/rwm.h
+index abe631e..607108a 100644
+--- a/userland/src/metal/rwm.h
++++ b/userland/src/metal/rwm.h
+@@ -149,7 +149,7 @@ struct rwm_texture *rwm_texture_new(struct rwa_texture *texture, const struct rw
+ void rwm_texture_free(struct rwm_texture *texture);
+ struct rwa_texture *rwm_texture_mesa(const struct rwm_texture *texture);
+ const struct rwa_texture_shape *rwm_texture_shape(const struct rwm_texture *texture);
+-void rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool two_planes);
++void rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool two_planes, unsigned plane);
+ int rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_t why_size);
+ void rwm_texture_copy_back_to(struct rwm_texture *texture, IOSurfaceRef surface);
+ bool rwm_texture_has_surface(const struct rwm_texture *texture);
+diff --git a/userland/src/metal/texture.cpp b/userland/src/metal/texture.cpp
+index 9c1c513..75b6d1f 100644
+--- a/userland/src/metal/texture.cpp
++++ b/userland/src/metal/texture.cpp
+@@ -21,6 +21,7 @@ struct rwm_texture {
+ 	IOSurfaceRef source = nullptr;    /* the copy-in road's (rwm_texture_copy_in) */
+ 	uint32_t source_seed = 0;         /* the source's seed when it was last copied in */
+ 	bool source_two_planes = false;   /* ... and it is YCbCr 4:2:0 in two planes, packed into one */
++	unsigned source_plane = 0;        /* which plane of source is copied in */
+ 	uint32_t in_place = 0;            /* the surface it lies over, drawn in place (src/metal/import.cpp) */
+ 
+ 	~rwm_texture()
+@@ -117,12 +118,12 @@ covers(IOSurfaceRef surface, const plane &p, size_t bytes, size_t rows)
+ }
+ 
+ /* the bytes of a texel of the formats the plug-in copies a surface into (HakiosMetalDevice's import:
+- * MTLPixelFormatBGRA8Unorm, its sRGB twin, RGBA8Unorm, RG8Unorm, R8Unorm), 0 for any other */
++ * MTLPixelFormatBGRA8Unorm, its sRGB twin, RGBA8Unorm, its sRGB twin, RG8Unorm, R8Unorm), 0 for any other */
+ size_t
+ texel_bytes(unsigned format)
+ {
+ 	switch (format) {
+-	case 80: case 81: case 70:
++	case 80: case 81: case 70: case 71:
+ 		return 4;
+ 	case 30:
+ 		return 2;
+@@ -132,6 +133,26 @@ texel_bytes(unsigned format)
+ 	return 0;
+ }
+ 
++bool
++needs_rb_swap(IOSurfaceRef surface, unsigned format)
++{
++	const uint32_t fourcc = (uint32_t)IOSurfaceGetPixelFormat(surface);
++
++	if (fourcc == 0x42475241u /* 'BGRA' */ && (format == 70 || format == 71)) {
++		return true;
++	}
++	if (fourcc == 0x52474241u /* 'RGBA' */ && (format == 80 || format == 81)) {
++		return true;
++	}
++	return false;
++}
++
++static inline uint8_t
++clamp_u8(int v)
++{
++	return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
++}
++
+ } // namespace
+ 
+ extern "C" struct rwm_texture *
+@@ -174,7 +195,7 @@ rwm_texture_shape(const struct rwm_texture *texture)
+  * so: the widgets' solid squares (24 October).
+  */
+ extern "C" void
+-rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool two_planes)
++rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool two_planes, unsigned plane)
+ {
+ 	if (texture->source != nullptr) {
+ 		CFRelease(texture->source);
+@@ -182,6 +203,7 @@ rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool
+ 	texture->source = (IOSurfaceRef)CFRetain(surface);
+ 	texture->source_seed = IOSurfaceGetSeed(surface) - 1;
+ 	texture->source_two_planes = two_planes;
++	texture->source_plane = plane;
+ }
+ 
+ extern "C" int
+@@ -208,16 +230,17 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+ 		return 0;
+ 	}
+ 
+-	const plane first = plane_of(texture->source, 0);
++	const plane first = plane_of(texture->source, texture->source_two_planes ? 0 : texture->source_plane);
+ 	const void *texels = first.base;
+ 	size_t row = first.row;
+ 	block packed;
+ 
+ 	/*
+ 	 * A YCbCr surface in two planes ('420f', '420v': the wallpaper, photographs), which Metal samples
+-	 * as one texture of format 500 -- (Y, Cb, Cr) out of the sampler, and QuartzCore's shader
+-	 * converting with its own matrix (fc_has_ycbcr_matrix). Here it is an RGBA8 texture holding
+-	 * exactly that: Y in red, the chroma of its 2 x 2 block in green and blue.
++	 * as one texture of format 500. In backboardd, QuartzCore's shader converts (Y, Cb, Cr) with its
++	 * own matrix (fc_has_ycbcr_matrix), so backboardd receives raw (Y, Cb, Cr, 255). Non-backboardd
++	 * callers (PhotosPicker, Photos, CoreImage) sample it as regular RGB, so convert BT.601 YCbCr
++	 * to RGBA8 here instead of exposing raw chroma as pink/green.
+ 	 */
+ 	if (texture->source_two_planes) {
+ 		const plane second = plane_of(texture->source, 1);
+@@ -234,6 +257,9 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+ 
+ 		const uint8_t *luma = first.base, *chroma = second.base;
+ 		const size_t luma_row = first.row, chroma_row = second.row;
++		const char *prog = getprogname();
++		const bool raw_ycbcr = (prog != nullptr && strcmp(prog, "backboardd") == 0);
++		const bool video_range = ((uint32_t)IOSurfaceGetPixelFormat(texture->source) == 0x34323076u /* '420v' */);
+ 
+ 		packed.reset((uint8_t *)malloc((size_t)width * height * 4));
+ 		if (packed == nullptr) {
+@@ -243,11 +269,33 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+ 			const uint8_t *l = luma + y * luma_row, *c = chroma + (y / 2) * chroma_row;
+ 			uint8_t *out = packed.get() + (size_t)y * width * 4;
+ 
+-			for (unsigned x = 0; x < width; x++) {
+-				out[4 * x + 0] = l[x];
+-				out[4 * x + 1] = c[(x / 2) * 2];
+-				out[4 * x + 2] = c[(x / 2) * 2 + 1];
+-				out[4 * x + 3] = 255;
++			if (raw_ycbcr) {
++				for (unsigned x = 0; x < width; x++) {
++					out[4 * x + 0] = l[x];
++					out[4 * x + 1] = c[(x / 2) * 2];
++					out[4 * x + 2] = c[(x / 2) * 2 + 1];
++					out[4 * x + 3] = 255;
++				}
++			} else if (video_range) {
++				for (unsigned x = 0; x < width; x++) {
++					const int yy = (int)l[x] - 16;
++					const int cb = (int)c[(x / 2) * 2] - 128;
++					const int cr = (int)c[(x / 2) * 2 + 1] - 128;
++					out[4 * x + 0] = clamp_u8((298 * yy + 409 * cr + 128) >> 8);
++					out[4 * x + 1] = clamp_u8((298 * yy - 100 * cb - 208 * cr + 128) >> 8);
++					out[4 * x + 2] = clamp_u8((298 * yy + 516 * cb + 128) >> 8);
++					out[4 * x + 3] = 255;
++				}
++			} else {
++				for (unsigned x = 0; x < width; x++) {
++					const int yy = (int)l[x];
++					const int cb = (int)c[(x / 2) * 2] - 128;
++					const int cr = (int)c[(x / 2) * 2 + 1] - 128;
++					out[4 * x + 0] = clamp_u8(yy + ((359 * cr + 128) >> 8));
++					out[4 * x + 1] = clamp_u8(yy - ((88 * cb + 183 * cr + 128) >> 8));
++					out[4 * x + 2] = clamp_u8(yy + ((454 * cb + 128) >> 8));
++					out[4 * x + 3] = 255;
++				}
+ 			}
+ 		}
+ 		texels = packed.get();
+@@ -260,7 +308,7 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+ 		const size_t texel = texel_bytes(texture->shape.pixel_format);
+ 
+ 		if (texel == 0) {
+-			snprintf(why, why_size, "a surface is copied into formats 80, 81, 70, 30 and 10, not %u",
++			snprintf(why, why_size, "a surface is copied into formats 80, 81, 70, 71, 30 and 10, not %u",
+ 				 texture->shape.pixel_format);
+ 			return -1;
+ 		}
+@@ -271,6 +319,24 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+ 				 texture->shape.pixel_format);
+ 			return -1;
+ 		}
++		if (texel == 4 && needs_rb_swap(texture->source, texture->shape.pixel_format)) {
++			packed.reset((uint8_t *)malloc((size_t)width * height * 4));
++			if (packed == nullptr) {
++				return 0;
++			}
++			for (unsigned y = 0; y < height; y++) {
++				const uint8_t *src = first.base + (size_t)y * first.row;
++				uint8_t *dst = packed.get() + (size_t)y * width * 4;
++				for (unsigned x = 0; x < width; x++) {
++					dst[4 * x + 0] = src[4 * x + 2];
++					dst[4 * x + 1] = src[4 * x + 1];
++					dst[4 * x + 2] = src[4 * x + 0];
++					dst[4 * x + 3] = src[4 * x + 3];
++				}
++			}
++			texels = packed.get();
++			row = (size_t)width * 4;
++		}
+ 	}
+ 	*bytes = row * height;
+ 	if (air->texture_write(texture->texture, 0, 0, origin, size, texels, row, why, why_size) != 0) {
+@@ -391,23 +457,41 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
+ 		return -1;
+ 	}
+ 
+-	surface_lock lock(surface, 0);
++	{
++		surface_lock lock(surface, 0);
+ 
+-	if (!lock.held()) {
+-		snprintf(why, why_size, "the surface could not be locked");
+-		return -1;
++		if (!lock.held()) {
++			snprintf(why, why_size, "the surface could not be locked");
++			return -1;
++		}
++		/* a surface without planes answers the plane calls with zero: the whole-surface ones */
++		const bool planar = IOSurfaceGetPlaneCount(surface) > 0;
++		uint8_t *base = (uint8_t *)(planar ? IOSurfaceGetBaseAddressOfPlane(surface, 0)
++						   : IOSurfaceGetBaseAddress(surface));
++		const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, 0) : IOSurfaceGetBytesPerRow(surface);
++		const size_t height = planar ? IOSurfaceGetHeightOfPlane(surface, 0) : IOSurfaceGetHeight(surface);
++		const size_t alloc = IOSurfaceGetAllocSize(surface), copy = row < pitch ? row : pitch;
++		const bool swap_rb = needs_rb_swap(surface, texture->shape.pixel_format);
++
++		for (size_t y = 0; base != nullptr && pitch != 0 && y < rows && y < height &&
++		     y * pitch + copy <= alloc; y++) {
++			uint8_t *dst = base + y * pitch;
++			const uint8_t *src = scratch.get() + y * row;
++			if (swap_rb) {
++				const size_t px_count = copy / 4;
++				for (size_t x = 0; x < px_count; x++) {
++					dst[4 * x + 0] = src[4 * x + 2];
++					dst[4 * x + 1] = src[4 * x + 1];
++					dst[4 * x + 2] = src[4 * x + 0];
++					dst[4 * x + 3] = src[4 * x + 3];
++				}
++			} else {
++				memcpy(dst, src, copy);
++			}
++		}
+ 	}
+-	/* a surface without planes answers the plane calls with zero: the whole-surface ones */
+-	const bool planar = IOSurfaceGetPlaneCount(surface) > 0;
+-	uint8_t *base = (uint8_t *)(planar ? IOSurfaceGetBaseAddressOfPlane(surface, 0)
+-					   : IOSurfaceGetBaseAddress(surface));
+-	const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, 0) : IOSurfaceGetBytesPerRow(surface);
+-	const size_t height = planar ? IOSurfaceGetHeightOfPlane(surface, 0) : IOSurfaceGetHeight(surface);
+-	const size_t alloc = IOSurfaceGetAllocSize(surface), copy = row < pitch ? row : pitch;
+-
+-	for (size_t y = 0; base != nullptr && pitch != 0 && y < rows && y < height &&
+-	     y * pitch + copy <= alloc; y++) {
+-		memcpy(base + y * pitch, scratch.get() + y * row, copy);
++	if (texture->source == surface) {
++		texture->source_seed = IOSurfaceGetSeed(surface);
+ 	}
+ 	return 0;
+ }
 diff --git a/userland/src/var_store.c b/userland/src/var_store.c
 index c7fc750..940c70c 100644
 --- a/userland/src/var_store.c

@@ -26,7 +26,10 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/userland/com.hakios.jbprep.plist" ] && cp -f "$ROOT/userland/com.hakios.jbprep.plist" "$UPSTREAM/userland/com.hakios.jbprep.plist"
 [ -f "$ROOT/userland/HakiosFreePlace.plist" ] && cp -f "$ROOT/userland/HakiosFreePlace.plist" "$UPSTREAM/userland/HakiosFreePlace.plist"
 [ -f "$ROOT/userland/src/tweak_freeplace.m" ] && cp -f "$ROOT/userland/src/tweak_freeplace.m" "$UPSTREAM/userland/src/tweak_freeplace.m"
+[ -f "$ROOT/userland/src/import_photo.m" ] && cp -f "$ROOT/userland/src/import_photo.m" "$UPSTREAM/userland/src/import_photo.m"
+[ -f "$ROOT/userland/src/import_photo.entitlements" ] && cp -f "$ROOT/userland/src/import_photo.entitlements" "$UPSTREAM/userland/src/import_photo.entitlements"
 [ -f "$ROOT/tools/mk-dropbear.sh" ] && cp -f "$ROOT/tools/mk-dropbear.sh" "$UPSTREAM/tools/mk-dropbear.sh" && chmod +x "$UPSTREAM/tools/mk-dropbear.sh"
+[ -f "$ROOT/tools/adhoc-sign.py" ] && cp -f "$ROOT/tools/adhoc-sign.py" "$UPSTREAM/tools/adhoc-sign.py" && chmod +x "$UPSTREAM/tools/adhoc-sign.py"
 
 for p in "$ROOT"/patches/*.patch; do
     [ -f "$p" ] || continue

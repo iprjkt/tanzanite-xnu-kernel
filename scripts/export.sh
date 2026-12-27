@@ -21,7 +21,10 @@ cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c" "$ROOT/kernel/overlay/bsd/dev
 [ -f "$UPSTREAM/userland/com.hakios.jbprep.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.jbprep.plist" "$ROOT/userland/com.hakios.jbprep.plist"
 [ -f "$UPSTREAM/userland/HakiosFreePlace.plist" ] && cp -f "$UPSTREAM/userland/HakiosFreePlace.plist" "$ROOT/userland/HakiosFreePlace.plist"
 [ -f "$UPSTREAM/userland/src/tweak_freeplace.m" ] && cp -f "$UPSTREAM/userland/src/tweak_freeplace.m" "$ROOT/userland/src/tweak_freeplace.m"
+[ -f "$UPSTREAM/userland/src/import_photo.m" ] && cp -f "$UPSTREAM/userland/src/import_photo.m" "$ROOT/userland/src/import_photo.m"
+[ -f "$UPSTREAM/userland/src/import_photo.entitlements" ] && cp -f "$UPSTREAM/userland/src/import_photo.entitlements" "$ROOT/userland/src/import_photo.entitlements"
 [ -f "$UPSTREAM/tools/mk-dropbear.sh" ] && cp -f "$UPSTREAM/tools/mk-dropbear.sh" "$ROOT/tools/mk-dropbear.sh"
+[ -f "$UPSTREAM/tools/adhoc-sign.py" ] && cp -f "$UPSTREAM/tools/adhoc-sign.py" "$ROOT/tools/adhoc-sign.py" && chmod +x "$ROOT/tools/adhoc-sign.py"
 git -C "$UPSTREAM" diff > "$PATCH"
 
 echo "exported soc/mt6789.toml, devices/tanzanite/board.toml, loader/ufs.h, mtk_fts.c, mtk_ufs.c, mtk_audio.c, mtk_usb.c, dropbear files, and $(basename "$PATCH") ($(wc -l < "$PATCH") lines)"
