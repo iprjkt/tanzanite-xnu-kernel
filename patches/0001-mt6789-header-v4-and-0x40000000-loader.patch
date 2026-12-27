@@ -869,7 +869,7 @@ index 81b0dc0..5f7905c 100644
 +	mtk_usb_init();
  }
 diff --git a/kernel/overlay/bsd/dev/mtk_battery.c b/kernel/overlay/bsd/dev/mtk_battery.c
-index cfc5fe9..53bf133 100644
+index cfc5fe9..c40ad1b 100644
 --- a/kernel/overlay/bsd/dev/mtk_battery.c
 +++ b/kernel/overlay/bsd/dev/mtk_battery.c
 @@ -45,6 +45,13 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -952,6 +952,27 @@ index cfc5fe9..53bf133 100644
  	}
  	mtk_pwrap_unlock();
  	return ok;
+@@ -275,7 +307,10 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+ 			/* hundredths of a percent: counts x pAh / (uAh x 100) */
+ 			by_charge = start_hundredths + (int32_t)((int64_t)(int32_t)(charge - start_charge) * CAR_COUNT_PAH / ((int64_t)CELL_UAH * 100));
+ 			by_charge = by_charge < 0 ? 0 : by_charge > 10000 ? 10000 : by_charge;
+-			if (by_charge - by_voltage > APART_HUNDREDTHS || by_voltage - by_charge > APART_HUNDREDTHS) {
++			/* Only cross-check against the open-circuit voltage curve when NOT charging:
++			 * on high-voltage cells (e.g. 4.48 V tanzanite), charging terminal voltage sits
++			 * >300 mV above OCV and would falsely discard Android's accurate coulomb counter. */
++			if (!charger && (by_charge - by_voltage > APART_HUNDREDTHS || by_voltage - by_charge > APART_HUNDREDTHS)) {
+ 				if (!apart_said) {
+ 					apart_said = true;
+ 					printf("mtkbatt: %d%% by the charge and %d%% by the voltage (%d mV at rest): the voltage is believed from here\n",
+@@ -299,7 +334,7 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+ 			b.status = 2;
+ 		} else if (b.percent_hundredths >= 9950) {
+ 			b.status = 4;
+-		} else if (current && kept_ma <= 0) {
++		} else if (current && kept_ma <= 0 && ma <= 0) {
+ 			b.status = 3;
+ 		} else {
+ 			b.status = 1;
 diff --git a/kernel/overlay/bsd/dev/mtk_connsys.c b/kernel/overlay/bsd/dev/mtk_connsys.c
 index 8aa5ddf..444b37b 100644
 --- a/kernel/overlay/bsd/dev/mtk_connsys.c
@@ -8150,7 +8171,7 @@ index 4a8937b..1560399 100644
  	say_kept(line);
  	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
-index ed0d12f..d45209b 100644
+index ed0d12f..4dd303d 100644
 --- a/userland/src/inject_sb.c
 +++ b/userland/src/inject_sb.c
 @@ -38,6 +38,8 @@
@@ -8538,7 +8559,7 @@ index ed0d12f..d45209b 100644
  static Class (*original_provider_for_screen)(id self, SEL selector, id screen, id info);
  
  static Class
-@@ -881,18 +1207,518 @@ provider_for_screen(id self, SEL selector, id screen, id info)
+@@ -881,18 +1207,536 @@ provider_for_screen(id self, SEL selector, id screen, id info)
  {
  	static int said;
  	Class answer = original_provider_for_screen(self, selector, screen, info);
@@ -8628,11 +8649,11 @@ index ed0d12f..d45209b 100644
 +sample_bgra_iosurface(void *s, int (*fn_lock)(void *, uint32_t, uint32_t *),
 +    int (*fn_unlock)(void *, uint32_t, uint32_t *), void *(*fn_base)(void *),
 +    size_t (*fn_w)(void *), size_t (*fn_h)(void *), size_t (*fn_bpr)(void *),
-+    uint32_t (*fn_fmt)(void *), double *out_r, double *out_g, double *out_b)
++    uint32_t (*fn_fmt)(void *), size_t (*fn_alloc)(void *), double *out_r, double *out_g, double *out_b)
 +{
-+	size_t w = fn_w(s), h = fn_h(s), bpr = fn_bpr(s);
++	size_t w = fn_w(s), h = fn_h(s), bpr = fn_bpr(s), alloc = fn_alloc ? fn_alloc(s) : 0;
 +	uint32_t fmt = fn_fmt(s);
-+	if (fmt != 0x42475241u || w < 1000 || h < 2000 || bpr < w * 4) {
++	if (fmt != 0x42475241u || w < 1000 || h < 2000 || bpr < w * 4 || (alloc != 0 && alloc < h * bpr)) {
 +		return 0;
 +	}
 +	if (fn_lock(s, 1 /* kIOSurfaceLockReadOnly */, NULL) != 0) {
@@ -8685,6 +8706,7 @@ index ed0d12f..d45209b 100644
 +	dim_fn fn_h = (dim_fn)dlsym(iosurf, "IOSurfaceGetHeight");
 +	dim_fn fn_bpr = (dim_fn)dlsym(iosurf, "IOSurfaceGetBytesPerRow");
 +	fmt_fn fn_fmt = (fmt_fn)dlsym(iosurf, "IOSurfaceGetPixelFormat");
++	dim_fn fn_alloc = (dim_fn)dlsym(iosurf, "IOSurfaceGetAllocSize");
 +	if (!fn_lookup || !fn_lock || !fn_unlock || !fn_base || !fn_w || !fn_h || !fn_bpr || !fn_fmt) {
 +		return;
 +	}
@@ -8696,7 +8718,7 @@ index ed0d12f..d45209b 100644
 +			continue;
 +		}
 +		double r = 0, g = 0, b = 0;
-+		int ok = sample_bgra_iosurface(s, fn_lock, fn_unlock, fn_base, fn_w, fn_h, fn_bpr, fn_fmt, &r, &g, &b);
++		int ok = sample_bgra_iosurface(s, fn_lock, fn_unlock, fn_base, fn_w, fn_h, fn_bpr, fn_fmt, fn_alloc, &r, &g, &b);
 +		CFRelease(s);
 +		if (ok) {
 +			pthread_mutex_lock(&wp_snap_lock);
@@ -8972,12 +8994,29 @@ index ed0d12f..d45209b 100644
 +	}
 +}
 +
++static double (*orig_power_trailing_width)(id self, SEL selector);
++
++/*
++ * -[SBPowerAlertElement _trailingViewWidth] only has table entries for iPhone 14 Pro/Max
++ * screen classes 21..24 (85.0 / 97.0 pt) and returns 0.0 on 1125x2436, which shoves the
++ * battery percentage digits behind the Dynamic Island camera cutout. Return 85.0 pt when
++ * stock returns 0.0.
++ */
++static double
++hakios_power_trailing_width(id self, SEL selector)
++{
++	double w = orig_power_trailing_width ? orig_power_trailing_width(self, selector) : 0.0;
++	return w >= 1.0 ? w : 85.0;
++}
++
 +static void
 +install_dynamic_island_capsule(void)
 +{
 +	if (!dynamic_island_enabled()) {
 +		return;
 +	}
++	hook_layout_if_present("SBPowerAlertElement", "_trailingViewWidth",
++	    (IMP)hakios_power_trailing_width, (void **)&orig_power_trailing_width);
 +	hook_layout_if_present("SBSystemApertureMagiciansCurtainView", "layoutSubviews",
 +	    (IMP)hakios_curtain_layout, (void **)&orig_curtain_layout);
 +	hook_layout_if_present("SBSystemApertureContainerView", "layoutSubviews",
@@ -9061,7 +9100,7 @@ index ed0d12f..d45209b 100644
  static void
  status_bar_provider(void)
  {
-@@ -1186,6 +2012,156 @@ load_tweaks(void)
+@@ -1186,6 +2030,156 @@ load_tweaks(void)
  	(void)sysctlbyname("kern.hakios.host_keep", NULL, NULL, line, strlen(line));     /* (kept whole for the host) */
  }
  
@@ -9218,7 +9257,68 @@ index ed0d12f..d45209b 100644
  /*
   * Where SpringBoard dies, when it does: the program counter, the link register and the return
   * addresses up the frame-pointer chain, all unslid, so that a crash in the shared cache can be
-@@ -1540,26 +2516,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
+@@ -1218,6 +2212,15 @@ say_the_fault(int signal_number, siginfo_t *info, void *context_in)
+ 	}
+ 	say("hakios: SpringBoard: signal %d at %p, pc %#lx, lr %#lx, called from%s (unslid)\n", signal_number,
+ 	    info != NULL ? info->si_addr : NULL, pc - slide, lr - slide, frames);
++	{
++		FILE *fp = fopen("/tmp/hakios_faults.log", "a");
++		if (fp != NULL) {
++			fprintf(fp, "SIGNAL %d in %s[%d] at %p pc=%#lx lr=%#lx frames=%s\n",
++			    signal_number, getprogname() ? getprogname() : "?", getpid(),
++			    info != NULL ? info->si_addr : NULL, pc - slide, lr - slide, frames);
++			fclose(fp);
++		}
++	}
+ 	if (strcmp(getprogname(), "SpringBoard") != 0 && context != NULL && context->uc_mcontext != NULL) {
+ 		/* in another program (a poster's): by symbol, and kept to the end of the log */
+ 		keep_line("%s[%d]: signal %d at %p", getprogname(), getpid(), signal_number, info != NULL ? info->si_addr : NULL);
+@@ -1235,11 +2238,44 @@ say_the_fault(int signal_number, siginfo_t *info, void *context_in)
+ 	raise(signal_number);
+ }
+ 
++static void (*prev_uncaught_handler)(id exception);
++
++static void
++hakios_sb_uncaught_exception(id exc)
++{
++	FILE *fp = fopen("/tmp/hakios_faults.log", "a");
++	if (fp != NULL) {
++		id nm = exc ? SEND(id, exc, "name") : NULL;
++		id rsn = exc ? SEND(id, exc, "reason") : NULL;
++		id syms = exc ? SEND(id, exc, "callStackSymbols") : NULL;
++		const char *ns = nm ? SEND(const char *, nm, "UTF8String") : "?";
++		const char *rs = rsn ? SEND(const char *, rsn, "UTF8String") : "?";
++		fprintf(fp, "UNCAUGHT EXCEPTION in %s[%d]: %s: %s\n",
++		    getprogname() ? getprogname() : "?", getpid(), ns ? ns : "?", rs ? rs : "?");
++		long cnt = syms ? SEND(long, syms, "count") : 0;
++		for (long i = 0; i < cnt && i < 20; i++) {
++			id s = SEND1(id, syms, "objectAtIndex:", long, i);
++			const char *cs = s ? SEND(const char *, s, "UTF8String") : "";
++			fprintf(fp, "  #%ld %s\n", i, cs ? cs : "");
++		}
++		fclose(fp);
++	}
++	if (prev_uncaught_handler) {
++		prev_uncaught_handler(exc);
++	}
++}
++
+ static void
+ watch_for_faults(void)
+ {
+ 	struct sigaction action;
++	void (*set_exc)(void (*)(id)) = (void (*)(void (*)(id)))dlsym(RTLD_DEFAULT, "NSSetUncaughtExceptionHandler");
++	void (*(*get_exc)(void))(id) = (void (*(*)(void))(id))dlsym(RTLD_DEFAULT, "NSGetUncaughtExceptionHandler");
+ 
++	if (set_exc != NULL) {
++		prev_uncaught_handler = get_exc ? get_exc() : NULL;
++		set_exc(hakios_sb_uncaught_exception);
++	}
+ 	memset(&action, 0, sizeof(action));
+ 	action.sa_sigaction = say_the_fault;
+ 	action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+@@ -1540,26 +2576,47 @@ ignore_logical_screen_class(__unused id self, __unused SEL selector)
  	return YES;
  }
  
@@ -9274,7 +9374,7 @@ index ed0d12f..d45209b 100644
  /*
   * Camera.app has no icon on the home screen (run 577): SpringBoard's icon model shows an icon whose app has a tag (SBAppTags: "still-camera") only when
   * the tag is in its visible tags, which come from MobileGestalt's answers (venice, arkit, any-telephony, ...), and "still-camera" is not there: this
-@@ -1606,13 +2603,241 @@ show_camera_icon(unsigned seconds)
+@@ -1606,13 +2663,241 @@ show_camera_icon(unsigned seconds)
  	});
  }
  
@@ -9517,7 +9617,15 @@ index ed0d12f..d45209b 100644
  	int token;
  
  	if (name == NULL) {
-@@ -1628,6 +2853,14 @@ hakios_springboard_init(void)
+@@ -1621,6 +2906,7 @@ hakios_springboard_init(void)
+ 	if (strcmp(name, "SpringBoard") != 0) {
+ 		static char who[64];
+ 
++		slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+ 		snprintf(who, sizeof(who), " of %s", name);
+ 		layers_of = who;
+ 		if ((say_fd = open("/dev/console", O_WRONLY | O_NOCTTY)) < 0) {
+@@ -1628,6 +2914,14 @@ hakios_springboard_init(void)
  		}
  		poster_log();
  		watch_for_faults();
@@ -9532,7 +9640,7 @@ index ed0d12f..d45209b 100644
  		{
  			/* the poster's stuck main thread only with its log (poster_log=1): its lines fill the kept ones */
  			char args[1024] = "";
-@@ -1661,11 +2894,16 @@ hakios_springboard_init(void)
+@@ -1661,11 +2955,16 @@ hakios_springboard_init(void)
  	show_camera_icon(12);
  	show_camera_icon(40);
  	load_tweaks();
@@ -9549,7 +9657,7 @@ index ed0d12f..d45209b 100644
  	activation = replace_method("SBLockdownManager", "_setupActivationState", 0x1c4bc8dfcUL, (IMP)setup_activation_state);
  	original_set_setup_required_reason = (void (*)(id, SEL, long))replace_method("SBSetupManager",
  	    "_setSetupRequiredReason:", 0x1c4cdd3a4UL, (IMP)set_setup_required_reason);
-@@ -1674,8 +2912,24 @@ hakios_springboard_init(void)
+@@ -1674,8 +2973,24 @@ hakios_springboard_init(void)
  	plain_vibrancy();
  	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
  	    (IMP)lock_long_press);
@@ -9576,7 +9684,7 @@ index ed0d12f..d45209b 100644
  	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",
  	    "_createOrDestroyWallpaperOverlayView", 0x1c4af7860UL, (IMP)switcher_wallpaper_overlay);
  	/*
-@@ -1767,6 +3021,8 @@ hakios_springboard_init(void)
+@@ -1767,6 +3082,8 @@ hakios_springboard_init(void)
  		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
  		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
  		battery_post_notifications();
@@ -9609,7 +9717,7 @@ index a0f35d7..6ebfd21 100644
  	d->sampler_count = s->sampler_count;
  	for (unsigned i = 0; i < s->sampler_count; i++) {
 diff --git a/userland/src/metal/import.cpp b/userland/src/metal/import.cpp
-index a9fb818..bd24a63 100644
+index a9fb818..1eb022c 100644
 --- a/userland/src/metal/import.cpp
 +++ b/userland/src/metal/import.cpp
 @@ -133,7 +133,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
@@ -9621,27 +9729,27 @@ index a9fb818..bd24a63 100644
  				road->kind = RWM_IMPORT_COPY_IN;
  			}
  			return copy;
-@@ -150,11 +150,15 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -150,11 +150,14 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  		snprintf(line, sizeof(line), "!rwm ycbcr: no RGBA8 texture: %s", why2);
  		say(line);
  	}
 -	/* read and never drawn into (MTLTextureUsageRenderTarget, 0x4, not asked for): copied in */
 -	if (texture == nullptr && plane == 0 && !(shape.usage & 0x4) && IOSurfaceGetPlaneCount(s) <= 1 &&
+-	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
+-	     shape.pixel_format == 30 || shape.pixel_format == 10) && air->texture_create != nullptr &&
+-	    air->texture_write != nullptr) {
 +	/* read and never drawn into (MTLTextureUsageRenderTarget, 0x4, not asked for): copied in,
 +	 * including individual planes (plane 0 R8 / plane 1 RG8) of biplanar YCbCr IOSurfaces for
 +	 * CVMetalTextureCache / PhotosPicker / CoreImage */
 +	const size_t surface_planes = IOSurfaceGetPlaneCount(s);
 +	const bool plane_ok = (surface_planes <= 1 && plane == 0) || (surface_planes > 1 && plane < surface_planes);
-+	if (texture == nullptr && plane_ok && !(shape.usage & 0x4) &&
- 	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
--	     shape.pixel_format == 30 || shape.pixel_format == 10) && air->texture_create != nullptr &&
--	    air->texture_write != nullptr) {
-+	     shape.pixel_format == 71 || shape.pixel_format == 30 || shape.pixel_format == 10) &&
++	const size_t bpp = rwm_texel_bytes(shape.pixel_format);
++	if (texture == nullptr && plane_ok && !(shape.usage & 0x4) && bpp != 0 &&
 +	    air->texture_create != nullptr && air->texture_write != nullptr) {
  		char why2[256] = { 0 };
  		struct rwa_texture *own = air->texture_create(device, &shape, why2, sizeof(why2));
  
-@@ -162,7 +166,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -162,7 +165,7 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  			struct rwm_texture *copy = rwm_texture_new(own, &shape);
  
  			if (copy != nullptr) {
@@ -9650,20 +9758,18 @@ index a9fb818..bd24a63 100644
  				road->kind = RWM_IMPORT_COPY_IN;
  			}
  			return copy;
-@@ -174,8 +178,10 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -174,8 +177,8 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  			rwm_print("no texture to copy a surface into: %s\n", why2);
  		}
  	}
 -	if (texture == nullptr && plane == 0 && shape.pixel_format == 80 && air->texture_create != nullptr &&
 -	    air->texture_read != nullptr) {
-+	if (texture == nullptr && plane == 0 && surface_planes <= 1 &&
-+	    (shape.pixel_format == 80 || shape.pixel_format == 81 || shape.pixel_format == 70 ||
-+	     shape.pixel_format == 71) &&
++	if (texture == nullptr && plane == 0 && surface_planes <= 1 && bpp != 0 &&
 +	    air->texture_create != nullptr && air->texture_read != nullptr) {
  		char why2[256] = { 0 };
  
  		texture = air->texture_create(device, &shape, why2, sizeof(why2));
-@@ -193,6 +199,9 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
+@@ -193,6 +196,9 @@ rwm_surface_import(struct rwa_device *device, IOSurfaceRef s, unsigned plane, co
  				say(line);
  			}
  			if (copy != nullptr) {
@@ -9686,20 +9792,21 @@ index 73dca3b..f4c896b 100644
  		}
  	}
 diff --git a/userland/src/metal/rwm.h b/userland/src/metal/rwm.h
-index abe631e..607108a 100644
+index abe631e..07a16ed 100644
 --- a/userland/src/metal/rwm.h
 +++ b/userland/src/metal/rwm.h
-@@ -149,7 +149,7 @@ struct rwm_texture *rwm_texture_new(struct rwa_texture *texture, const struct rw
+@@ -149,7 +149,8 @@ struct rwm_texture *rwm_texture_new(struct rwa_texture *texture, const struct rw
  void rwm_texture_free(struct rwm_texture *texture);
  struct rwa_texture *rwm_texture_mesa(const struct rwm_texture *texture);
  const struct rwa_texture_shape *rwm_texture_shape(const struct rwm_texture *texture);
 -void rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool two_planes);
++size_t rwm_texel_bytes(unsigned format);
 +void rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool two_planes, unsigned plane);
  int rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_t why_size);
  void rwm_texture_copy_back_to(struct rwm_texture *texture, IOSurfaceRef surface);
  bool rwm_texture_has_surface(const struct rwm_texture *texture);
 diff --git a/userland/src/metal/texture.cpp b/userland/src/metal/texture.cpp
-index 9c1c513..75b6d1f 100644
+index 9c1c513..ed4eb38 100644
 --- a/userland/src/metal/texture.cpp
 +++ b/userland/src/metal/texture.cpp
 @@ -21,6 +21,7 @@ struct rwm_texture {
@@ -9710,25 +9817,48 @@ index 9c1c513..75b6d1f 100644
  	uint32_t in_place = 0;            /* the surface it lies over, drawn in place (src/metal/import.cpp) */
  
  	~rwm_texture()
-@@ -117,12 +118,12 @@ covers(IOSurfaceRef surface, const plane &p, size_t bytes, size_t rows)
+@@ -116,22 +117,57 @@ covers(IOSurfaceRef surface, const plane &p, size_t bytes, size_t rows)
+ 	return end <= alloc;
  }
  
- /* the bytes of a texel of the formats the plug-in copies a surface into (HakiosMetalDevice's import:
+-/* the bytes of a texel of the formats the plug-in copies a surface into (HakiosMetalDevice's import:
 - * MTLPixelFormatBGRA8Unorm, its sRGB twin, RGBA8Unorm, RG8Unorm, R8Unorm), 0 for any other */
-+ * MTLPixelFormatBGRA8Unorm, its sRGB twin, RGBA8Unorm, its sRGB twin, RG8Unorm, R8Unorm), 0 for any other */
++/* the bytes of a texel for every linear uncompressed Metal pixel format supported by libhakiosair */
  size_t
  texel_bytes(unsigned format)
  {
  	switch (format) {
 -	case 80: case 81: case 70:
-+	case 80: case 81: case 70: case 71:
- 		return 4;
- 	case 30:
- 		return 2;
-@@ -132,6 +133,26 @@ texel_bytes(unsigned format)
+-		return 4;
+-	case 30:
+-		return 2;
+-	case 10:
++	case 1: case 10: case 11: case 12: case 13: case 14:
+ 		return 1;
++	case 20: case 22: case 23: case 24: case 25:
++	case 30: case 31: case 32: case 33: case 34:
++	case 40: case 41: case 42: case 43:
++		return 2;
++	case 53: case 54: case 55:
++	case 60: case 62: case 63: case 64: case 65:
++	case 70: case 71: case 72: case 73: case 74:
++	case 80: case 81:
++		return 4;
++	case 103: case 104: case 105:
++	case 110: case 112: case 113: case 114: case 115:
++		return 8;
++	case 123: case 124: case 125:
++		return 16;
+ 	}
  	return 0;
  }
  
++extern "C" size_t
++rwm_texel_bytes(unsigned format)
++{
++	return texel_bytes(format);
++}
++
 +bool
 +needs_rb_swap(IOSurfaceRef surface, unsigned format)
 +{
@@ -9752,7 +9882,7 @@ index 9c1c513..75b6d1f 100644
  } // namespace
  
  extern "C" struct rwm_texture *
-@@ -174,7 +195,7 @@ rwm_texture_shape(const struct rwm_texture *texture)
+@@ -174,7 +210,7 @@ rwm_texture_shape(const struct rwm_texture *texture)
   * so: the widgets' solid squares (24 October).
   */
  extern "C" void
@@ -9761,7 +9891,7 @@ index 9c1c513..75b6d1f 100644
  {
  	if (texture->source != nullptr) {
  		CFRelease(texture->source);
-@@ -182,6 +203,7 @@ rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool
+@@ -182,6 +218,7 @@ rwm_texture_copy_in_from(struct rwm_texture *texture, IOSurfaceRef surface, bool
  	texture->source = (IOSurfaceRef)CFRetain(surface);
  	texture->source_seed = IOSurfaceGetSeed(surface) - 1;
  	texture->source_two_planes = two_planes;
@@ -9769,7 +9899,7 @@ index 9c1c513..75b6d1f 100644
  }
  
  extern "C" int
-@@ -208,16 +230,17 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -208,16 +245,17 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  		return 0;
  	}
  
@@ -9791,7 +9921,7 @@ index 9c1c513..75b6d1f 100644
  	 */
  	if (texture->source_two_planes) {
  		const plane second = plane_of(texture->source, 1);
-@@ -234,6 +257,9 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -234,6 +272,9 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  
  		const uint8_t *luma = first.base, *chroma = second.base;
  		const size_t luma_row = first.row, chroma_row = second.row;
@@ -9801,7 +9931,7 @@ index 9c1c513..75b6d1f 100644
  
  		packed.reset((uint8_t *)malloc((size_t)width * height * 4));
  		if (packed == nullptr) {
-@@ -243,11 +269,33 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -243,11 +284,33 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  			const uint8_t *l = luma + y * luma_row, *c = chroma + (y / 2) * chroma_row;
  			uint8_t *out = packed.get() + (size_t)y * width * 4;
  
@@ -9840,7 +9970,7 @@ index 9c1c513..75b6d1f 100644
  			}
  		}
  		texels = packed.get();
-@@ -260,7 +308,7 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -260,7 +323,7 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  		const size_t texel = texel_bytes(texture->shape.pixel_format);
  
  		if (texel == 0) {
@@ -9849,7 +9979,7 @@ index 9c1c513..75b6d1f 100644
  				 texture->shape.pixel_format);
  			return -1;
  		}
-@@ -271,6 +319,24 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
+@@ -271,6 +334,24 @@ rwm_texture_copy_in(struct rwm_texture *texture, size_t *bytes, char *why, size_
  				 texture->shape.pixel_format);
  			return -1;
  		}
@@ -9874,7 +10004,22 @@ index 9c1c513..75b6d1f 100644
  	}
  	*bytes = row * height;
  	if (air->texture_write(texture->texture, 0, 0, origin, size, texels, row, why, why_size) != 0) {
-@@ -391,23 +457,41 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
+@@ -374,11 +455,12 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
+ 	const struct rwm_air *air = rwm_air();
+ 	const unsigned origin[3] = { 0, 0, 0 };
+ 	const unsigned size[3] = { texture->shape.width, texture->shape.height, 1 };
+-	const size_t row = (size_t)texture->shape.width * 4, rows = texture->shape.height;
++	const size_t bpp = texel_bytes(texture->shape.pixel_format);
++	const size_t row = (size_t)texture->shape.width * (bpp ? bpp : 4), rows = texture->shape.height;
+ 	IOSurfaceRef surface = texture->surface;
+ 	char inner[256] = { 0 };
+ 
+-	if (surface == nullptr || air->texture_read == nullptr) {
++	if (surface == nullptr || air->texture_read == nullptr || bpp == 0) {
+ 		return 0;
+ 	}
+ 	/* one buffer per call: the window server commits from more than one thread, and a buffer
+@@ -391,23 +473,41 @@ rwm_texture_sync_surface(struct rwm_texture *texture, char *why, size_t why_size
  		return -1;
  	}
  
@@ -9896,7 +10041,7 @@ index 9c1c513..75b6d1f 100644
 +		const size_t pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, 0) : IOSurfaceGetBytesPerRow(surface);
 +		const size_t height = planar ? IOSurfaceGetHeightOfPlane(surface, 0) : IOSurfaceGetHeight(surface);
 +		const size_t alloc = IOSurfaceGetAllocSize(surface), copy = row < pitch ? row : pitch;
-+		const bool swap_rb = needs_rb_swap(surface, texture->shape.pixel_format);
++		const bool swap_rb = (bpp == 4) && needs_rb_swap(surface, texture->shape.pixel_format);
 +
 +		for (size_t y = 0; base != nullptr && pitch != 0 && y < rows && y < height &&
 +		     y * pitch + copy <= alloc; y++) {
