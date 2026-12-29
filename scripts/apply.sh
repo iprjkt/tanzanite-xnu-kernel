@@ -26,6 +26,8 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/userland/com.hakios.jbprep.plist" ] && cp -f "$ROOT/userland/com.hakios.jbprep.plist" "$UPSTREAM/userland/com.hakios.jbprep.plist"
 [ -f "$ROOT/userland/HakiosFreePlace.plist" ] && cp -f "$ROOT/userland/HakiosFreePlace.plist" "$UPSTREAM/userland/HakiosFreePlace.plist"
 [ -f "$ROOT/userland/src/tweak_freeplace.m" ] && cp -f "$ROOT/userland/src/tweak_freeplace.m" "$UPSTREAM/userland/src/tweak_freeplace.m"
+[ -f "$ROOT/userland/HakiosCCFix.plist" ] && cp -f "$ROOT/userland/HakiosCCFix.plist" "$UPSTREAM/userland/HakiosCCFix.plist"
+[ -f "$ROOT/userland/src/tweak_ccfix.m" ] && cp -f "$ROOT/userland/src/tweak_ccfix.m" "$UPSTREAM/userland/src/tweak_ccfix.m"
 [ -f "$ROOT/userland/src/import_photo.m" ] && cp -f "$ROOT/userland/src/import_photo.m" "$UPSTREAM/userland/src/import_photo.m"
 [ -f "$ROOT/userland/src/import_photo.entitlements" ] && cp -f "$ROOT/userland/src/import_photo.entitlements" "$UPSTREAM/userland/src/import_photo.entitlements"
 [ -f "$ROOT/tools/mk-dropbear.sh" ] && cp -f "$ROOT/tools/mk-dropbear.sh" "$UPSTREAM/tools/mk-dropbear.sh" && chmod +x "$UPSTREAM/tools/mk-dropbear.sh"

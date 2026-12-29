@@ -869,10 +869,10 @@ index 81b0dc0..5f7905c 100644
 +	mtk_usb_init();
  }
 diff --git a/kernel/overlay/bsd/dev/mtk_battery.c b/kernel/overlay/bsd/dev/mtk_battery.c
-index cfc5fe9..1b21208 100644
+index cfc5fe9..b8239ce 100644
 --- a/kernel/overlay/bsd/dev/mtk_battery.c
 +++ b/kernel/overlay/bsd/dev/mtk_battery.c
-@@ -45,6 +45,13 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -45,7 +45,17 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  #define PWRAP_WACS2_VLDCLR      0xc28
  #define PWRAP_FSM(r)            (((r) >> 16) & 7u)
  
@@ -883,10 +883,27 @@ index cfc5fe9..1b21208 100644
 +#define PWRAP89_WACS2_STATUS    0x8a8
 +#define PWRAP89_FSM(r)          (((r) >> 1) & 7u)
 +
++#define MT6358_RTC_BBPU         0x0588          /* bit 6: CBUSY */
++#define RTC_BBPU_CBUSY          (1u << 6)
  #define MT6358_RTC_AL_MTH       0x05aa          /* bits 14:8: the percentage Android's gauge shows */
++#define MT6358_RTC_WRTGR        0x05c2          /* write 1 to latch RTC registers */
  #define MT6358_CHR_CON0         0x0a88
  #define CHR_CON0_CHRDET         (1u << 5)
-@@ -79,11 +86,21 @@ extern void hakios_test_wr(vm_offset_t address, uint32_t value);
+ #define MT6358_FGADC_CON0       0x0d08
+@@ -61,9 +71,12 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+ #define COUNT_NV                164795          /* 1.8 V x 3 / 32768, in nV a count */
+ #define FG_COUNT_NA             762939          /* 250 mV / 65536 over 5 mOhm, in nA a count */
++#define FG_COUNT_NA_MT6789      695500          /* tanzanite MT6366 live-calibrated nA/count */
+ #define CAR_COUNT_PAH           107425          /* run 764: 9.94 mAh by the current while the counter fell 92546, in pAh a count */
++#define CAR_COUNT_PAH_MT6789    99427           /* tanzanite MT6366 live-calibrated pAh/count (R_FG=5mOhm, CAR_TUNE=101) */
+ #define CELL_UAH                ((int)hakios_board()->battery.design_uah)       /* the board file's [battery] */
+ #define CELL_MOHM               280
++#define CELL_MOHM_MT6789        130             /* tanzanite FG_METER_RESISTANCE=70mOhm + cell internal R */
+ #define FULL_MV                 4410
+ #define APART_HUNDREDTHS        3000
+ 
+@@ -79,11 +92,21 @@ extern void hakios_test_wr(vm_offset_t address, uint32_t value);
  #define pw_wr(at, value)        (pwrap[(at) / 4] = (value))
  #endif
  
@@ -909,7 +926,7 @@ index cfc5fe9..1b21208 100644
  			return true;
  		}
  	}
-@@ -97,11 +114,20 @@ pmic_read(uint32_t reg, uint16_t *value)
+@@ -97,11 +120,20 @@ pmic_read(uint32_t reg, uint16_t *value)
  
  	mtk_pwrap_lock();
  	if (pwrap_wait(0)) {
@@ -935,7 +952,7 @@ index cfc5fe9..1b21208 100644
  		}
  	}
  	mtk_pwrap_unlock();
-@@ -115,8 +141,14 @@ pmic_write(uint32_t reg, uint16_t value)
+@@ -115,8 +147,14 @@ pmic_write(uint32_t reg, uint16_t value)
  
  	mtk_pwrap_lock();
  	if (pwrap_wait(0)) {
@@ -952,22 +969,96 @@ index cfc5fe9..1b21208 100644
  	}
  	mtk_pwrap_unlock();
  	return ok;
-@@ -223,7 +255,8 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -194,18 +232,29 @@ gauge_latch(int16_t *current, uint32_t *charge)
+ }
+ 
+ /* the cell's charge at rest by its voltage, in hundredths of a percent: (mV, hundredths) */
++struct ocv_point {
++	int32_t mv, hundredths;
++};
++
+ static int32_t
+ percent_of(int32_t mv)
+ {
+-	static const struct { int32_t mv, hundredths; } curve[] = {
++	static const struct ocv_point curve_445[] = {
+ 		{ 3400, 0 }, { 3620, 500 }, { 3690, 1000 }, { 3745, 2000 }, { 3785, 3000 }, { 3825, 4000 }, { 3885, 5000 },
+ 		{ 3985, 6000 }, { 4100, 7000 }, { 4225, 8000 }, { 4345, 9000 }, { 4395, 9700 }, { FULL_MV, 10000 },
+ 	};
++	static const struct ocv_point curve_448[] = {
++		{ 3400, 0 }, { 3620, 500 }, { 3695, 1000 }, { 3755, 2000 }, { 3800, 3000 }, { 3845, 4000 }, { 3905, 5000 },
++		{ 4005, 6000 }, { 4120, 7000 }, { 4245, 8000 }, { 4355, 9000 }, { 4415, 9600 }, { 4460, 10000 },
++	};
++	const struct ocv_point *curve = is_mt6789_pwrap() ? curve_448 : curve_445;
++	unsigned count = is_mt6789_pwrap() ? (unsigned)(sizeof(curve_448) / sizeof(curve_448[0]))
++	                                   : (unsigned)(sizeof(curve_445) / sizeof(curve_445[0]));
+ 
+ 	if (mv <= curve[0].mv) {
+ 		return 0;
+ 	}
+-	for (unsigned i = 1; i < sizeof(curve) / sizeof(curve[0]); i++) {
++	for (unsigned i = 1; i < count; i++) {
+ 		if (mv <= curve[i].mv) {
+ 			return curve[i - 1].hundredths + (mv - curve[i - 1].mv) * (curve[i].hundredths - curve[i - 1].hundredths) / (curve[i].mv - curve[i - 1].mv);
+ 		}
+@@ -213,6 +262,28 @@ percent_of(int32_t mv)
+ 	return 10000;
+ }
+ 
++/* Persist updated SOC into MT6366 RTC_AL_MTH (bits 14:8) so Android/HyperOS stays in sync on reboot. */
++static void
++rtc_write_soc(int32_t pct)
++{
++	uint16_t cur = 0, bbpu = 0;
++	uint16_t next;
++
++	if (pct < 1 || pct > 100) {
++		return;
++	}
++	if (!pmic_read(MT6358_RTC_AL_MTH, &cur)) {
++		return;
++	}
++	next = (uint16_t)((cur & 0x80ffu) | (((uint16_t)pct & 0x7fu) << 8));
++	if (next == cur) {
++		return;
++	}
++	if (pmic_write(MT6358_RTC_AL_MTH, next) && pmic_write(MT6358_RTC_WRTGR, 1)) {
++		(void)pmic_until(MT6358_RTC_BBPU, RTC_BBPU_CBUSY, 0, 20, &bbpu);
++	}
++}
++
+ static void
+ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -223,12 +294,19 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
  	int32_t start_hundredths = -1;  /* Android's percentage, or -1 */
  	uint32_t start_charge = 0;
  	uint16_t rtc = 0;
 -	bool counted = false, apart_said = false;
++	int32_t last_rtc_pct = -1;
 +	bool counted = false, apart_said = false, prev_charger = false, have_charger = false;
 +	uint32_t unplugged_looks = 0;
++	bool mt6789 = is_mt6789_pwrap();
++	int64_t fg_count_na = mt6789 ? FG_COUNT_NA_MT6789 : FG_COUNT_NA;
++	int64_t car_count_pah = mt6789 ? CAR_COUNT_PAH_MT6789 : CAR_COUNT_PAH;
++	int32_t cell_mohm = mt6789 ? CELL_MOHM_MT6789 : CELL_MOHM;
  
  	PE_parse_boot_argn("mtkbatt", &level, sizeof(level));
  	pwrap = (volatile uint32_t *)ml_io_map(PWRAP_BASE, 0x1000);
-@@ -263,8 +296,20 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
- 			ma = (int32_t)((int64_t)gauge * FG_COUNT_NA / 1000000);
- 		}
- 		rest_mv = mv - ma * CELL_MOHM / 1000;
--		kept_mv = kept_mv == 0 ? rest_mv : (kept_mv * 3 + rest_mv) / 4;
--		kept_ma = (kept_ma * 3 + ma) / 4;
+ 	if (pmic_read(MT6358_RTC_AL_MTH, &rtc) && ((rtc >> 8) & 0x7f) >= 1 && ((rtc >> 8) & 0x7f) <= 100) {
+ 		start_hundredths = (int32_t)((rtc >> 8) & 0x7f) * 100;
++		last_rtc_pct = (int32_t)((rtc >> 8) & 0x7f);
+ 	}
+ 	delay_for_interval(20000, NSEC_PER_MSEC);
+ 	for (;; delay_for_interval(level == 2 ? 2000 : 10000, NSEC_PER_MSEC)) {
+@@ -260,11 +338,23 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+ 		charger = pmic_read(MT6358_CHR_CON0, &chr) && (chr & CHR_CON0_CHRDET);
+ 		current = gauge_latch(&gauge, &charge);
+ 		if (current) {
+-			ma = (int32_t)((int64_t)gauge * FG_COUNT_NA / 1000000);
++			ma = (int32_t)((int64_t)gauge * fg_count_na / 1000000);
++		}
++		rest_mv = mv - ma * cell_mohm / 1000;
 +		if (have_charger && charger != prev_charger) {
 +			kept_mv = rest_mv;
 +			kept_ma = ma;
@@ -981,15 +1072,31 @@ index cfc5fe9..1b21208 100644
 +			unplugged_looks = 0;
 +		} else if (unplugged_looks < 1000) {
 +			unplugged_looks++;
-+		}
+ 		}
+-		rest_mv = mv - ma * CELL_MOHM / 1000;
+-		kept_mv = kept_mv == 0 ? rest_mv : (kept_mv * 3 + rest_mv) / 4;
+-		kept_ma = (kept_ma * 3 + ma) / 4;
  		by_voltage = percent_of(kept_mv);
  		if (current && start_hundredths >= 0 && level != 3) {
  			if (!counted) {
-@@ -275,7 +320,12 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -273,9 +363,24 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+ 				printf("mtkbatt: Android left %d%% (RTC_AL_MTH %#x); the charge is counted from %#x\n", start_hundredths / 100, rtc, charge);
+ 			}
  			/* hundredths of a percent: counts x pAh / (uAh x 100) */
- 			by_charge = start_hundredths + (int32_t)((int64_t)(int32_t)(charge - start_charge) * CAR_COUNT_PAH / ((int64_t)CELL_UAH * 100));
+-			by_charge = start_hundredths + (int32_t)((int64_t)(int32_t)(charge - start_charge) * CAR_COUNT_PAH / ((int64_t)CELL_UAH * 100));
++			by_charge = start_hundredths + (int32_t)((int64_t)(int32_t)(charge - start_charge) * car_count_pah / ((int64_t)CELL_UAH * 100));
  			by_charge = by_charge < 0 ? 0 : by_charge > 10000 ? 10000 : by_charge;
 -			if (by_charge - by_voltage > APART_HUNDREDTHS || by_voltage - by_charge > APART_HUNDREDTHS) {
++			if (mt6789) {
++				int32_t cur_pct = (by_charge + 50) / 100;
++				if (cur_pct < 1) {
++					cur_pct = 1;
++				}
++				if (cur_pct != last_rtc_pct) {
++					rtc_write_soc(cur_pct);
++					last_rtc_pct = cur_pct;
++				}
++			}
 +			/* Only cross-check against the open-circuit voltage curve after >= 6 consecutive
 +			 * unplugged looks (60 s in normal mode) and only when voltage proves the cell is
 +			 * much more depleted than stale RTC claims, so 4.48 V surface voltage or high-load
@@ -999,7 +1106,7 @@ index cfc5fe9..1b21208 100644
  				if (!apart_said) {
  					apart_said = true;
  					printf("mtkbatt: %d%% by the charge and %d%% by the voltage (%d mV at rest): the voltage is believed from here\n",
-@@ -299,7 +349,7 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -299,7 +404,7 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
  			b.status = 2;
  		} else if (b.percent_hundredths >= 9950) {
  			b.status = 4;
@@ -3618,7 +3725,7 @@ index 4416986..9305bc0 100644
  
  #endif /* _SYS_MTK_EMMC_H_ */
 diff --git a/kernel/overlay/iokit/Kernel/HakiosMali.cpp b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
-index a4b83b2..8d57faa 100644
+index a4b83b2..ffbce88 100644
 --- a/kernel/overlay/iokit/Kernel/HakiosMali.cpp
 +++ b/kernel/overlay/iokit/Kernel/HakiosMali.cpp
 @@ -38,6 +38,7 @@ bool mtk_mali_ready(void);
@@ -3736,15 +3843,19 @@ index a4b83b2..8d57faa 100644
  		return kIOReturnNoMemory;
  	}
  	b->memory = memory;
-@@ -409,6 +437,7 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
+@@ -408,6 +436,11 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
+ 	}
  	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
  		if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
++			/* Match Linux DRM drm_gem_prime_fd_to_handle: re-importing an already-imported
++			 * surface on the same client returns the existing handle WITHOUT bumping a kernel
++			 * handle refcount (Panfrost calls drmPrimeFDToHandle twice per import — once in
++			 * panfrost_bo_import and once in pan_kmod_bo_import — and closes the handle once
++			 * when its userspace refcount hits 0). */
  			b = &fBuffers[i];
-+			b->refs++;
  			request->handle = i + 1;
  			break;
- 		}
-@@ -598,9 +627,15 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+@@ -598,9 +631,15 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
  			} else if (r.sseq.seq == ~0ull && surface->useCount[0] != 0 && (overDisplayed & 255) == 0) {
  				hakios_keep("HakiosMali: surfaces drawn into while the display holds them: %u", overDisplayed);
  			}
@@ -3762,7 +3873,7 @@ index a4b83b2..8d57faa 100644
  		} else {
  			ret = kIOReturnNotFound;
  		}
-@@ -634,7 +669,38 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+@@ -634,7 +673,38 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
  	case kDrmGemClose:
  		b = buffer(r.close.handle);
  		if (b != NULL) {
@@ -7001,7 +7112,7 @@ index 32a7fa3..03a3145 100755
  # same way: unpacked into the prefix and written into dpkg's database, so that Sileo has them as installed. Their
  # "firmware" dependency is taken out below with the others'. (30 October: Cylinder Remade, from its GitHub repository.)
 diff --git a/userland/build.sh b/userland/build.sh
-index 2785c1d..d488229 100755
+index 2785c1d..fb4a7a0 100755
 --- a/userland/build.sh
 +++ b/userland/build.sh
 @@ -112,9 +112,11 @@ IOS_JOBS=${JOBS-"
@@ -7013,7 +7124,7 @@ index 2785c1d..d488229 100755
  # MORE_JOBS="label ...": other the system jobs added to the list for a run (the wallpaper's: com.apple.mediaserverd,
 -# which decodes HEIC -- the posters' pictures -- for every process)
 +# which decodes HEIC -- the posters' pictures -- for every process, and ImageConversionService for poster thumbnails)
-+MORE_JOBS=${MORE_JOBS-"com.apple.photos.ImageConversionService com.apple.FileProvider com.apple.FileCoordination com.apple.quicklook.ThumbnailsAgent com.apple.mobiletimerd com.apple.liveactivitiesd com.apple.uikit.eyedropperd com.apple.duetexpertd com.apple.coreduetd"}
++MORE_JOBS=${MORE_JOBS-"com.apple.photos.ImageConversionService com.apple.FileProvider com.apple.FileCoordination com.apple.quicklook.ThumbnailsAgent com.apple.mobiletimerd com.apple.liveactivitiesd com.apple.uikit.eyedropperd com.apple.duetexpertd com.apple.coreduetd com.apple.donotdisturbd com.apple.biomed"}
  [ -n "$MORE_JOBS" ] && IOS_JOBS="$IOS_JOBS $MORE_JOBS"
  # DROP_JOBS="label ...": jobs left out for a run (com.apple.chronod: no widget extensions, run 326)
  for j in $DROP_JOBS; do IOS_JOBS=$(echo " $IOS_JOBS " | tr '\n\t' '  ' | sed "s/ $j / /g"); done
@@ -7043,7 +7154,7 @@ index 2785c1d..d488229 100755
  		# (with an entitlement for "battery_test open URL", if ldid is there: src/battery_test.c)
  		$DYN -framework CoreFoundation -framework IOKit -lsqlite3 -o obj/battery_test src/battery_test.c &&
  			{ ${LDID:-ldid} -Ssrc/battery_test.entitlements obj/battery_test 2>/dev/null ||
-@@ -255,6 +260,10 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
+@@ -255,6 +260,14 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
  		# program either as the one library the kernel inserts or opened by a library of ours
  		$DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework CoreFoundation -lobjc \
  			-o obj/libhakios-tweaks.dylib src/inject_tweaks.c
@@ -7051,10 +7162,14 @@ index 2785c1d..d488229 100755
 +		$DYN -fobjc-arc -Os -dynamiclib -install_name /var/jb/usr/lib/TweakInject/HakiosFreePlace.dylib \
 +			-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
 +			-o obj/HakiosFreePlace.dylib src/tweak_freeplace.m
++		# ... and our CCAster companion fix tweak (src/tweak_ccfix.m): cross-page add, resize hitboxes, 60fps drag
++		$DYN -fobjc-arc -Os -dynamiclib -install_name /var/jb/usr/lib/TweakInject/HakiosCCFix.dylib \
++			-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
++			-o obj/HakiosCCFix.dylib src/tweak_ccfix.m
  		# ... and inside an application, to say what killed it (src/inject_app.c)
  		$DYN -dynamiclib -install_name /hakios/lib/libhakios-app.dylib -lobjc \
  			-o obj/libhakios-app.dylib src/inject_app.c
-@@ -309,6 +318,7 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
+@@ -309,6 +322,7 @@ if [ -d $SYSFILES/rootfs/usr/lib ]; then
  	[ -f obj/metal_test ] && cp obj/metal_test root/bin/
  	[ -f obj/net_test ] && cp obj/net_test root/bin/
  	[ -f obj/fbgrab ] && cp obj/fbgrab root/bin/
@@ -7062,7 +7177,7 @@ index 2785c1d..d488229 100755
  	[ -f obj/battery_test ] && cp obj/battery_test root/bin/
  	[ -f obj/keychain_test ] && cp obj/keychain_test root/bin/
  	[ -f obj/wifipw_test ] && cp obj/wifipw_test root/bin/
-@@ -434,6 +444,23 @@ with open(path, 'w') as f:
+@@ -434,6 +448,23 @@ with open(path, 'w') as f:
  	[ -n "$QUIET" ] && : > root/etc/quiet
  	# the jobs the system's launchd will see (/System/Library/LaunchDaemons is a symlink to this directory)
  	cp com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
@@ -7086,7 +7201,7 @@ index 2785c1d..d488229 100755
  	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $SYSFILES/rootfs root/LaunchDaemons $IOS_JOBS
  fi
  # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
-@@ -452,6 +479,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
+@@ -452,6 +483,13 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
  		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
  	done
  fi
@@ -7100,7 +7215,7 @@ index 2785c1d..d488229 100755
  # the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and so not in
  # the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1; the first phone's radio,
  # connsys_step=17, without the Qualcomm phone's firmware beside it)
-@@ -507,6 +541,88 @@ for f in extensions.plist extensions.plist.sig; do
+@@ -507,6 +545,93 @@ for f in extensions.plist extensions.plist.sig; do
  	[ -f $SYSFILES/rootfs/System/Library/xpc/$f ] && cp $SYSFILES/rootfs/System/Library/xpc/$f root/xpc/
  done
  [ -d root/lib/HakiosAudio.driver ] && ln -s /hakios/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
@@ -7180,6 +7295,11 @@ index 2785c1d..d488229 100755
 +		cp obj/HakiosFreePlace.dylib root/jb/usr/lib/TweakInject/
 +		cp HakiosFreePlace.plist root/jb/usr/lib/TweakInject/
 +	fi
++	if [ -f obj/HakiosCCFix.dylib ] && [ -f HakiosCCFix.plist ]; then
++		mkdir -p root/jb/usr/lib/TweakInject
++		cp obj/HakiosCCFix.dylib root/jb/usr/lib/TweakInject/
++		cp HakiosCCFix.plist root/jb/usr/lib/TweakInject/
++	fi
 +	for c in $SILEO_BIN; do
 +		ln -sf /var/jb/usr/bin/$c root/jb-bin/$c
 +	done
@@ -7189,7 +7309,7 @@ index 2785c1d..d488229 100755
  # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
  # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/hakios_image.c)
  python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs hakios=root | tail -1
-@@ -679,6 +795,8 @@ if [ -f $SYSFILES/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
+@@ -679,6 +804,8 @@ if [ -f $SYSFILES/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
  	# our audio device, where the audio server looks for such plug-ins (and for no others: Apple's are left out)
  	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
  	ln -s /hakios/lib/HakiosAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver
@@ -7198,6 +7318,70 @@ index 2785c1d..d488229 100755
  	# the OS cryptex: on a device a separate volume grafted at /System/Cryptexes/OS. It holds the dyld
  	# shared cache (dyld looks there first) and a few libraries and resources outside the cache.
  	mkdir -p sysroot/System/Cryptexes
+diff --git a/userland/mkjobs.py b/userland/mkjobs.py
+index 72e39bf..a981be3 100755
+--- a/userland/mkjobs.py
++++ b/userland/mkjobs.py
+@@ -99,6 +99,59 @@ for label in labels:
+     missing = '' if present(program) else '   (NOT in the system image!)'
+     print(f'  job {label}: {program}{missing}')
+ 
++# Protect critical UI/system daemons from XNU Jetsam (default priority 30 caused backboardd/logd/mediaserverd
++# kills and resprings under memory pressure during CC resize and Focus UI). Keep memory limits unlimited (-1)
++# so no daemon is killed by an artificial cap while prioritizing background processes for reclamation first.
++jetsam_src = f'{src}/com.apple.jetsamproperties.D22.plist'
++if os.path.isfile(jetsam_src):
++    with open(jetsam_src, 'rb') as f:
++        jp = plistlib.load(f)
++    v4 = jp.get('Version4', {})
++    # Strip hard/soft per-daemon memory caps to -1 so daemons don't get artificially jetsam-killed
++    for cat in ('Daemon', 'SystemApp', 'App', 'Angel', 'Extension', 'SystemXPCService', 'XPCService'):
++        ov = v4.get(cat, {}).get('Override', {})
++        for name, cfg in list(ov.items()):
++            if not isinstance(cfg, dict):
++                continue
++            for lim in ('ActiveSoftMemoryLimit', 'ActiveHardMemoryLimit',
++                        'InactiveSoftMemoryLimit', 'InactiveHardMemoryLimit'):
++                if lim in cfg:
++                    cfg[lim] = -1
++    daemon_ov = v4.setdefault('Daemon', {}).setdefault('Override', {})
++    critical_priorities = {
++        'com.apple.runningboardd': 180,
++        'com.apple.logd': 180,
++        'com.apple.powerd': 180,
++        'com.apple.notifyd': 180,
++        'com.apple.cfprefsd.xpc.daemon': 180,
++        'com.apple.cfprefsd.xpc.daemon.system': 180,
++        'com.apple.backboardd': 170,
++        'com.apple.SpringBoard': 160,
++        'com.apple.mediaserverd': 140,
++        'com.apple.wifid': 140,
++        'com.apple.bluetoothd': 120,
++        'com.apple.mediaremoted': 120,
++        'com.apple.PaperBoard': 120,
++        'com.apple.PosterBoard': 120,
++        'com.apple.lsd': 120,
++        'com.apple.containermanagerd': 120,
++        'com.apple.containermanagerd.system': 120,
++        'com.apple.mobile.usermanagerd': 120,
++        'com.apple.iconservices.iconservicesagent': 100,
++        'com.apple.donotdisturbd': 100,
++        'com.apple.biomed': 80,
++    }
++    for dlabel, prio in critical_priorities.items():
++        entry = daemon_ov.setdefault(dlabel, {})
++        entry['JetsamPriority'] = prio
++        entry['ActiveSoftMemoryLimit'] = -1
++        entry['InactiveSoftMemoryLimit'] = -1
++        entry['InactiveHardMemoryLimit'] = -1
++    for jp_name in ('com.apple.jetsamproperties.D22.plist', 'com.apple.jetsamproperties.D221.plist'):
++        with open(f'{dest}/{jp_name}', 'wb') as f:
++            plistlib.dump(jp, f, fmt=plistlib.FMT_BINARY)
++    print(f'  jetsam: wrote D22/D221 priorities (backboardd=170, SpringBoard=160, mediaserverd=140, unlimited caps)')
++
+ if rest:
+     count = 0
+     rest_jobs = [(src, name) for name in sorted(os.listdir(src))]
 diff --git a/userland/src/eagl.c b/userland/src/eagl.c
 index 6fc484d..05d39b1 100644
 --- a/userland/src/eagl.c
