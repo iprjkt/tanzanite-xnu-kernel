@@ -5171,7 +5171,7 @@ index e8391c6..d81402f 100644
  	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
  		for (;;) {
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
-index e204e97..a4c2d8e 100644
+index e204e97..b897b29 100644
 --- a/kernel/patches/0001-build.patch
 +++ b/kernel/patches/0001-build.patch
 @@ -61,7 +61,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
@@ -5216,10 +5216,154 @@ index e204e97..a4c2d8e 100644
   
   bsd/libkern/crc32.c			standard
 -@@ -155,6 +184,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
-+@@ -155,6 +186,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +186,17 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
   bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
   bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
   bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
+@@ -109,6 +116,9 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/miscfs/apfs/apfs_vfsops.c		optional apfs
+ +bsd/miscfs/apfs/apfs_vnops.c		optional apfs
+ +bsd/miscfs/ramfs/ramfs.c			optional ramfs
+++bsd/miscfs/ext2/ext2_core.c			optional ext2
+++bsd/miscfs/ext2/ext2_vfsops.c			optional ext2
+++bsd/miscfs/ext2/ext2_vnops.c			optional ext2
+  
+  bsd/miscfs/routefs/routefs_ops.c	optional routefs
+  
+@@ -131,12 +141,13 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ diff --git a/config/MASTER b/config/MASTER
+ --- a/config/MASTER
+ +++ b/config/MASTER
+-@@ -113,6 +113,8 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
++@@ -113,6 +113,9 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
+  #	4.4 filesystems
+  #
+  options		MOCKFS		# Boot from an executable	# <mockfs>
+ +options		APFS		# Apple File System, read only	# <apfs>
+ +options		RAMFS		# Read-write filesystem in memory	# <ramfs>
+++options		EXT2		# Second Extended File System, RW	# <ext2>
+  options		FIFO		# fifo support			# <fifo>
+  options		FDESC		# fdesc_fs support		# <fdesc>
+  options		DEVFS		# devfs support			# <devfs>
+@@ -159,7 +170,7 @@ diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+ -#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
+ +#  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump config_vnguard ]
+ +#  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump config_vnguard ]
+-+#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs mockfs ramfs apfs ]
+++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs mockfs ramfs apfs ext2 ]
+  #  FILESYS_RELEASE= [ FILESYS_BASE ]
+  #  FILESYS_DEV =    [ FILESYS_BASE config_union_mounts fdesc ]
+  #  FILESYS_DEBUG =  [ FILESYS_BASE config_union_mounts fdesc ]
+diff --git a/kernel/patches/0007-vfs.patch b/kernel/patches/0007-vfs.patch
+index 7c600b6..8e39013 100644
+--- a/kernel/patches/0007-vfs.patch
++++ b/kernel/patches/0007-vfs.patch
+@@ -247,7 +247,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+ --- a/bsd/vfs/vfs_conf.c
+ +++ b/bsd/vfs/vfs_conf.c
+-@@ -103,6 +103,15 @@ extern  struct vfsops mockfs_vfsops;
++@@ -103,6 +103,19 @@ extern  struct vfsops mockfs_vfsops;
+  extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+  #endif /* MOCKFS */
+  
+@@ -255,6 +255,10 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+ +extern  struct vfsops ramfs_vfsops;
+ +#endif /* RAMFS */
+ +
+++#if EXT2
+++extern  struct vfsops ext2_vfsops;
+++#endif /* EXT2 */
+++
+ +#if APFS
+ +extern  struct vfsops apfs_vfsops;
+ +extern  int apfs_mountroot(mount_t, vnode_t, vfs_context_t);
+@@ -263,18 +267,19 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+  enum fs_type_num {
+  	FT_NFS = 2,
+  	FT_DEVFS = 19,
+-@@ -110,7 +119,9 @@ enum fs_type_num {
++@@ -110,7 +123,10 @@ enum fs_type_num {
+  	FT_ROUTEFS = 21,
+  	FT_NULLFS = 22,
+  	FT_BINDFS = 23,
+ -	FT_MOCKFS  = 0x6D6F636B
+ +	FT_MOCKFS  = 0x6D6F636B,
+ +	FT_RAMFS   = 0x72616D66,
+++	FT_EXT2    = 0x65787432,
+ +	FT_APFS    = 0x61706673
+  };
+  
+  int fstypenumstart = FT_BINDFS + 1;
+-@@ -194,6 +205,54 @@ static struct vfstable vfstbllist[] = {
++@@ -194,6 +210,73 @@ static struct vfstable vfstbllist[] = {
+  	},
+  #endif /* BINDFS */
+  
+@@ -297,6 +302,25 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+ +	},
+ +#endif /* RAMFS */
+ +
+++#if EXT2
+++	/* Standard Linux ext2 read-write filesystem (device path in mount data) */
+++	{
+++		.vfc_vfsops = &ext2_vfsops,
+++		.vfc_name = "ext2",
+++		.vfc_typenum = FT_EXT2,
+++		.vfc_refcount = 0,
+++		.vfc_flags = MNT_LOCAL,
+++		.vfc_mountroot = NULL,
+++		.vfc_next = NULL,
+++		.vfc_reserved1 = 0,
+++		.vfc_reserved2 = 0,
+++		.vfc_vfsflags = VFC_VFSGENERICARGS | VFC_VFS64BITREADY | VFC_VFSNATIVEXATTR,
+++		.vfc_descptr = NULL,
+++		.vfc_descsize = 0,
+++		.vfc_sysctl = NULL
+++	},
+++#endif /* EXT2 */
+++
+ +#if APFS
+ +	/*
+ +	 * Apple File System, read only: the root and every image of this port's (the RAM
+@@ -329,7 +353,7 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+  #if MOCKFS
+  	/* If we are configured for it, mockfs should always be the last standard entry (and thus the last FS we attempt mountroot with) */
+  	{
+-@@ -298,6 +357,15 @@ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
++@@ -298,6 +381,19 @@ extern const struct vnodeopv_desc devfs_fdesc_vnodeop_opv_desc;
+  extern const struct vnodeopv_desc mockfs_vnodeop_opv_desc;
+  #endif /* MOCKFS */
+  
+@@ -338,6 +362,10 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+ +extern const struct vnodeopv_desc ramfs_vnodeop_opv_desc;
+ +#endif /* RAMFS */
+ +
+++#if EXT2
+++extern const struct vnodeopv_desc ext2_vnodeop_opv_desc;
+++#endif /* EXT2 */
+++
+ +#if APFS
+ +extern const struct vnodeopv_desc apfs_vnodeop_opv_desc;
+ +#endif /* APFS */
+@@ -345,13 +373,16 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+  extern const struct vnodeopv_desc nullfs_vnodeop_opv_desc;
+  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
+  
+-@@ -327,5 +395,11 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
++@@ -327,5 +423,14 @@ const struct vnodeopv_desc *vfs_opv_descs[] = {
+  #if MOCKFS
+  	&mockfs_vnodeop_opv_desc,
+  #endif /* MOCKFS */
+ +#if RAMFS
+ +	&ramfs_vnodeop_opv_desc,
+ +#endif /* RAMFS */
+++#if EXT2
+++	&ext2_vnodeop_opv_desc,
+++#endif /* EXT2 */
+ +#if APFS
+ +	&apfs_vnodeop_opv_desc,
+ +#endif /* APFS */
 diff --git a/loader/build.sh b/loader/build.sh
 index d85f104..fda6ca1 100755
 --- a/loader/build.sh
@@ -6886,6 +7030,26 @@ index 40cce2f..34036cc 100644
  #undef STUB
  
  #include "hakios_input.c"
+diff --git a/tests/run.sh b/tests/run.sh
+index 598d34d..d2bd567 100755
+--- a/tests/run.sh
++++ b/tests/run.sh
+@@ -46,5 +46,15 @@ for test in input_queue_test station_test apple80211_test sparse_driver_test gua
+ 		"$out/$test" "$scenario" || failed=1
+ 	done
+ done
++if command -v mke2fs >/dev/null && command -v e2fsck >/dev/null; then
++	echo "== ext2_driver_test"
++	if ! "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -I"$SRC/.." "$HERE/ext2_driver_test.c" -o "$out/ext2_driver_test"; then
++		failed=1
++	else
++		for scenario in $("$out/ext2_driver_test"); do
++			"$out/ext2_driver_test" "$scenario" || failed=1
++		done
++	fi
++fi
+ [ "$failed" = 0 ] || { echo "tests: FAILED (above)"; exit 1; }
+ echo "tests: ok"
 diff --git a/tools/boards.py b/tools/boards.py
 index d66e40d..81935d2 100755
 --- a/tools/boards.py
@@ -7669,7 +7833,7 @@ index 333f24e..30b7a9b 100644
  /* over a texture of the core's that is made already (src/metal/import.cpp), which it takes: freed with
   * this object, and at once when this object cannot be made */
 diff --git a/userland/src/init.c b/userland/src/init.c
-index 645b859..1216cd2 100644
+index 645b859..dfea982 100644
 --- a/userland/src/init.c
 +++ b/userland/src/init.c
 @@ -101,6 +101,17 @@ bind_dir(const char *from, const char *to)
@@ -7708,7 +7872,180 @@ index 645b859..1216cd2 100644
  
  static int
  graft_tree(const char *from, const char *to, int top, int *made, int *linked)
-@@ -848,83 +859,101 @@ mount_writable(void)
+@@ -779,152 +790,264 @@ graft_tree(const char *from, const char *to, int top, int *made, int *linked)
+ 	return ok && chmod(to, mode) == 0;
+ }
+ 
++static int var_is_ext2;
++
+ static void
+ mount_writable(void)
+ {
+ 	static char skeleton[16384];
+ 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
+ 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
+-	int ok, fd, made = 0, files = 0;
+-	const char *jb;
++	static const char migrate_file[] = "/private/var/.hakios_migrate_var.bin";
++	int ok = 0, fd, made = 0, files = 0, need_skel = 1, has_migrate = 0;
++	const char *jb, *var_fs;
+ 	struct stat st;
+ 	ssize_t n;
+ 
+ 	printf("\n-- writable filesystem --\n");
+-	ok = mount("ramfs", "/private/var", 0, NULL) == 0;
+-	if (!ok) {
+-		printf("  mount: %s\n", strerror(errno));
++	var_fs = boot_arg("var_fs");
++	if (var_fs == NULL || strcmp(var_fs, "ramfs") != 0) {
++		if (mount("ext2", "/private/var", 0, (void *)"/dev/ufs0s1") == 0) {
++			var_is_ext2 = 1;
++			ok = 1;
++			printf("  mounted persistent ext2 (/dev/ufs0s1) on /private/var\n");
++		} else {
++			printf("  ext2 mount /dev/ufs0s1 failed (%s); falling back to ramfs\n", strerror(errno));
++		}
+ 	}
+-	check(ok, "mount a memory filesystem on /private/var");
+-
+-	/* the directories of the data volume, as listed in the template that ships with the system (system/mkvarskel.py) */
+-	fd = open(in_image("/etc/var.skel"), O_RDONLY, 0);
+-	n = fd >= 0 ? read(fd, skeleton, sizeof(skeleton) - 1) : -1;
+-	close(fd);
+-	skeleton[n > 0 ? n : 0] = 0;
+-	for (char *line = skeleton; ok && *line;) {
+-		char *end = strchr(line, '\n'), *f[6];
+-		int count;
+-
+-		if (end) {
+-			*end = 0;
++	if (!var_is_ext2) {
++		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
++		if (!ok) {
++			printf("  mount: %s\n", strerror(errno));
+ 		}
+-		count = split_tabs(line, f, 6);
+-		if (count == 5 && f[0][0] == 'd') {
+-			int mode = (int)parse_number(f[1], 8);
++		check(ok, "mount a memory filesystem on /private/var");
++	} else {
++		check(ok, "mount persistent ext2 on /private/var");
++		has_migrate = (stat(migrate_file, &st) == 0);
++		need_skel = has_migrate || (stat("/private/var/mobile", &st) != 0);
++	}
+ 
+-			ok = mkdir(f[4], mode) == 0 && chmod(f[4], mode) == 0 &&
+-			    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
+-			if (!ok) {
+-				printf("  %s: %s\n", f[4], strerror(errno));
++	/* Populate /private/var skeleton on ramfs or brand-new/migrating ext2 */
++	if (ok && need_skel) {
++		fd = open(in_image("/etc/var.skel"), O_RDONLY, 0);
++		n = fd >= 0 ? read(fd, skeleton, sizeof(skeleton) - 1) : -1;
++		close(fd);
++		skeleton[n > 0 ? n : 0] = 0;
++		for (char *line = skeleton; ok && *line;) {
++			char *end = strchr(line, '\n'), *f[6];
++			int count;
++
++			if (end) {
++				*end = 0;
+ 			}
+-			made++;
+-		} else if (count == 3 && f[0][0] == 'l') {
+-			symlink(f[1], f[2]);
+-		} else if (count == 6 && f[0][0] == 'f') {
+-			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image */
+-			if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
+-			    (int)parse_number(f[3], 10))) {
+-				printf("  %s: %s\n", f[4], strerror(errno));
++			count = split_tabs(line, f, 6);
++			if (count == 5 && f[0][0] == 'd') {
++				int mode = (int)parse_number(f[1], 8);
++				int mrc = mkdir(f[4], mode);
++
++				if (mrc != 0 && errno != 17 /* EEXIST */) {
++					ok = 0;
++					printf("  %s: %s\n", f[4], strerror(errno));
++				} else {
++					ok = chmod(f[4], mode) == 0 &&
++					    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
++					if (!ok) {
++						printf("  %s: %s\n", f[4], strerror(errno));
++					}
++				}
++				made++;
++			} else if (count == 3 && f[0][0] == 'l') {
++				symlink(f[1], f[2]);
++			} else if (count == 6 && f[0][0] == 'f') {
++				if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
++				    (int)parse_number(f[3], 10))) {
++					printf("  %s: %s\n", f[4], strerror(errno));
++				}
++				files++;
+ 			}
+-			files++;
++			if (!end) {
++				break;
++			}
++			line = end + 1;
+ 		}
+-		if (!end) {
+-			break;
++		for (unsigned i = 0; ok && i < sizeof(markers) / sizeof(markers[0]); i++) {
++			fd = open(markers[i], O_WRONLY | O_CREAT, 0644);
++			ok = fd >= 0 && chown(markers[i], 272, 272) == 0;
++			close(fd);
+ 		}
+-		line = end + 1;
++		printf("  %d directories, %d files\n", made, files);
++		check(ok && made > 50, "create the directories of the data volume");
+ 	}
+-	/*
+-	 * logd takes a log directory without this marker for one left by an
+-	 * older system, to be converted by logd_helper; these are brand new.
+-	 */
+-	for (unsigned i = 0; ok && i < sizeof(markers) / sizeof(markers[0]); i++) {
+-		fd = open(markers[i], O_WRONLY | O_CREAT, 0644);
+-		ok = fd >= 0 && chown(markers[i], 272, 272) == 0;
+-		close(fd);
++
++	if (ok && var_is_ext2) {
++		/* Keep ephemeral sockets and tmp files in clean per-boot ramfs mounts */
++		mkdir("/private/var/run", 0755);
++		if (mount("ramfs", "/private/var/run", 0, NULL) == 0) {
++			chmod("/private/var/run", 0755);
++			chown("/private/var/run", 0, 0);
++		}
++		mkdir("/private/var/tmp", 01777);
++		if (mount("ramfs", "/private/var/tmp", 0, NULL) == 0) {
++			chmod("/private/var/tmp", 01777);
++			chown("/private/var/tmp", 0, 0);
++		}
++		/* One-time migration from staged var_store slot0 archive */
++		if (has_migrate) {
++			char *margv[] = { (char *)in_image("/bin/var_store"), (char *)"load-file", (char *)migrate_file, NULL };
++			int mstatus = 0;
++			pid_t mpid = fork();
++
++			printf("\n-- one-time migration into ext2 /private/var --\n");
++			if (mpid == 0) {
++				execve(margv[0], margv, environ);
++				printf("  %s: %s\n", margv[0], strerror(errno));
++				_exit(127);
++			}
++			if (mpid > 0 && wait4(mpid, &mstatus, 0, NULL) == mpid &&
++			    WIFEXITED(mstatus) && WEXITSTATUS(mstatus) == 0) {
++				unlink(migrate_file);
++				(void)mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0);
++				printf("  migration complete; removed %s\n", migrate_file);
++			} else {
++				printf("  migration failed (status %d); keeping %s\n", mstatus, migrate_file);
++			}
++		}
+ 	}
+-	printf("  %d directories, %d files\n", made, files);
+-	check(ok && made > 50, "create the directories of the data volume");
  
  	/*
  	 * and the package manager's prefix, when the image was built with one (tools/mk-jb.sh): /jb of
@@ -7754,7 +8091,62 @@ index 645b859..1216cd2 100644
  			}
  		}
 -		grafted = graft_tree(jb, to, 1, &dirs, &entries);
--
++		if (ok && jb != NULL) {
++			const char *to = "/private/var/jb";
++			int dirs = 0, entries = 0, grafted = 0, users = 0, persisted_jb = 0;
++
++			if (var_is_ext2) {
++				/*
++				 * Persistent /private/var on ext2: keep /private/var/jb directly on ext2
++				 * so Sileo, apt, dpkg, and tweaks survive reboots without consuming ramfs.
++				 * Replace any legacy symlink from earlier ramfs jb-rw boots and pick up
++				 * an optional one-time staged migration directory (/private/var/.jb-migrate).
++				 */
++				if (lstat("/private/var/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK) {
++					unlink("/private/var/jb");
++				}
++				if (lstat("/private/var/jb", &st) != 0 &&
++				    lstat("/private/var/.jb-migrate", &st) == 0 &&
++				    (st.st_mode & S_IFMT) == S_IFDIR) {
++					if (rename("/private/var/.jb-migrate", "/private/var/jb") == 0) {
++						printf("  migrated /private/var/.jb-migrate -> /private/var/jb\n");
++					}
++				}
++				if (stat("/private/var/jb/.procursus_strapped", &st) == 0) {
++					grafted = 1;
++					persisted_jb = 1;
++				} else {
++					grafted = graft_tree(jb, to, 1, &dirs, &entries);
++				}
++			} else {
++				/*
++				 * With ramfs /private/var, put the prefix's writable copy on /private/preboot/jb-rw
++				 * or /hakios/jb-rw (ramfs) and symlink /private/var/jb to it.
++				 */
++				if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
++					unlink("/private/var/jb");
++					if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
++					    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
++						to = "/private/preboot/jb-rw/procursus";
++					} else {
++						printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
++					}
++				} else if (strcmp(jb, in_image("/jb")) == 0) {
++					strcpy(jb_rw, in_image("/jb-rw"));
++					strcpy(jb_procursus, in_image("/jb-rw/procursus"));
++					if (stat(jb_rw, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
++						unlink("/private/var/jb");
++						if (mount("ramfs", jb_rw, 0, NULL) == 0 &&
++						    symlink(jb_procursus, "/private/var/jb") == 0) {
++							to = jb_procursus;
++						} else {
++							printf("  the prefix on %s: %s\n", jb_rw, strerror(errno));
++						}
++					}
++				}
++				grafted = graft_tree(jb, to, 1, &dirs, &entries);
++			}
+ 
 -		/*
 -		 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
 -		 * application of the prefix runs as mobile and keeps its data there (Sileo's database).
@@ -7797,37 +8189,6 @@ index 645b859..1216cd2 100644
 -			if (pid == 0) {
 -				execve(argv[0], argv, envp);
 -				_exit(127);
-+		if (ok && jb != NULL) {
-+			const char *to = "/private/var/jb";
-+			int dirs = 0, entries = 0, grafted, users = 0;
-+
-+			/*
-+			 * With the root on the flash, the prefix's writable copy goes into a memory filesystem of its own
-+			 * outside /private/var (on /private/preboot/jb-rw or /hakios/jb-rw), as procursus, and /var/jb
-+			 * is a link to it: LaunchServices registers an application from there, and from /private/var not
-+			 * at all -- everything a package put in /var/jb/Applications was "Unable to register".
-+			 */
-+			if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
-+				if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
-+				    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
-+					to = "/private/preboot/jb-rw/procursus";
-+				} else {
-+					printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
-+				}
-+			} else if (strcmp(jb, in_image("/jb")) == 0) {
-+				strcpy(jb_rw, in_image("/jb-rw"));
-+				strcpy(jb_procursus, in_image("/jb-rw/procursus"));
-+				if (stat(jb_rw, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
-+					if (mount("ramfs", jb_rw, 0, NULL) == 0 &&
-+					    symlink(jb_procursus, "/private/var/jb") == 0) {
-+						to = jb_procursus;
-+					} else {
-+						printf("  the prefix on %s: %s\n", jb_rw, strerror(errno));
-+					}
-+				}
-+			}
-+			grafted = graft_tree(jb, to, 1, &dirs, &entries);
-+
 +			/*
 +			 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
 +			 * application of the prefix runs as mobile and keeps its data there (Sileo's database).
@@ -7845,19 +8206,26 @@ index 645b859..1216cd2 100644
 +				                               "/private/var/jb/var/lib/apt/sileolists/partial" };
 +
 +			for (unsigned i = 0; i < sizeof(mobiles) / sizeof(mobiles[0]); i++) {
-+				mkdir(mobiles[i], 0755);
-+				grafted = chown(mobiles[i], 501, 501) == 0 && grafted;
++				if (stat(mobiles[i], &st) != 0) {
++					mkdir(mobiles[i], 0755);
++					grafted = chown(mobiles[i], 501, 501) == 0 && grafted;
++				} else if (!persisted_jb) {
++					grafted = chown(mobiles[i], 501, 501) == 0 && grafted;
++				}
++			}
++			if (!persisted_jb) {
++				grafted = own_tree("/private/var/jb/var/mobile", 501) && grafted;
  			}
 -			if (pid > 0 && wait4(pid, &status, 0, NULL) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
--				users = 1;
-+			grafted = own_tree("/private/var/jb/var/mobile", 501) && grafted;
 +			/*
 +			 * The prefix's own user database. Its programs do not ask the system who a user is: they are
 +			 * built against libiosexec, which carries an ie_getpwnam of its own and reads
 +			 * /var/jb/etc/pwd.db -- a Berkeley database that pwd_mkdb makes from master.passwd and
 +			 * that the bootstrap does not ship, only the text it is made from.
 +			 */
-+			if (stat("/private/var/jb/usr/sbin/pwd_mkdb", &st) == 0) {
++			if (stat("/private/var/jb/etc/pwd.db", &st) == 0 && persisted_jb) {
+ 				users = 1;
++			} else if (stat("/private/var/jb/usr/sbin/pwd_mkdb", &st) == 0) {
 +				char *argv[] = { "/var/jb/usr/sbin/pwd_mkdb", "-p", "/var/jb/etc/master.passwd", NULL };
 +				char *envp[] = { "PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/usr/bin:/bin", NULL };
 +				int status = 0;
@@ -7871,8 +8239,12 @@ index 645b859..1216cd2 100644
 +					users = 1;
 +				}
  			}
-+			printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
-+			    users ? ", users resolvable" : "");
++			if (persisted_jb) {
++				printf("  /var/jb persistent on ext2 (%s)%s\n", to, users ? ", users resolvable" : "");
++			} else {
++				printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
++				    users ? ", users resolvable" : "");
++			}
 +			check(grafted, "graft the package manager's prefix onto the data volume");
  		}
 -		printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
@@ -7881,7 +8253,18 @@ index 645b859..1216cd2 100644
  	}
  }
  
-@@ -964,6 +993,51 @@ restore_var(void)
+@@ -946,6 +1069,10 @@ restore_var(void)
+ 	int status = 0;
+ 	pid_t pid;
+ 
++	if (var_is_ext2) {
++		printf("\n-- /private/var is persistent ext2 (skipping var_store load) --\n");
++		return;
++	}
+ 	if (wanted == NULL || strcmp(wanted, "1") != 0) {
+ 		return;
+ 	}
+@@ -964,6 +1091,51 @@ restore_var(void)
  	}
  }
  
@@ -7933,7 +8316,7 @@ index 645b859..1216cd2 100644
  static int
  count_entries(const char *path)
  {
-@@ -1395,12 +1469,34 @@ main(int argc, char **argv, char **envp)
+@@ -1395,12 +1567,34 @@ main(int argc, char **argv, char **envp)
  
  		if (dev != NULL) {
  			flash_root(dev);
@@ -11281,10 +11664,10 @@ index 9c1c513..b6d8357 100644
  	return 0;
  }
 diff --git a/userland/src/var_store.c b/userland/src/var_store.c
-index c7fc750..940c70c 100644
+index c7fc750..6e3f246 100644
 --- a/userland/src/var_store.c
 +++ b/userland/src/var_store.c
-@@ -233,10 +233,32 @@ static off_t stream_limit;              /* the end of the slot: nothing is read
+@@ -233,10 +233,44 @@ static off_t stream_limit;              /* the end of the slot: nothing is read
  static uint32_t stream_crc;
  static uint64_t entries;
  
@@ -11298,7 +11681,7 @@ index c7fc750..940c70c 100644
 +	size_t len = sizeof(dev_bytes);
 +
 +	if (sysctlbyname("kern.hakios.ufs_store_bytes", &dev_bytes, &len, NULL, 0) == 0 &&
-+	    dev_bytes >= (16ULL << 20) && dev_bytes < (uint64_t)(STORE_AT + SLOTS * SLOT_BYTES)) {
++	    dev_bytes >= (16ULL << 20)) {
 +		/* Dedicated tail device (/dev/rufs_darwin minor 1): leave final 1 MiB reserved */
 +		uint64_t usable = dev_bytes - (1ULL << 20);
 +		off_t per_slot = (off_t)((usable / SLOTS) & ~0xFFFFFULL);
@@ -11310,6 +11693,18 @@ index c7fc750..940c70c 100644
 +	}
 +}
 +
++/* Fail-closed guardrail: returns 1 if ext2 magic 0xEF53 at offset 1080, 0 if not, -1 on read error */
++static int
++device_is_ext2(int devfd)
++{
++	static uint8_t blk[BLOCK];
++
++	if (pread(devfd, blk, BLOCK, 0) != BLOCK) {
++		return -1;
++	}
++	return (blk[1024 + 56] == 0x53 && blk[1024 + 57] == 0xEF) ? 1 : 0;
++}
++
  static off_t
  slot_at(int slot)
  {
@@ -11318,7 +11713,7 @@ index c7fc750..940c70c 100644
  }
  
  static int
-@@ -427,7 +449,7 @@ static void
+@@ -427,7 +461,7 @@ static void
  stream_start(int slot, uint64_t bytes)
  {
  	at = slot_at(slot) + BLOCK;
@@ -11327,7 +11722,7 @@ index c7fc750..940c70c 100644
  	buffered = taken = 0;
  	stream_bytes = 0;
  	stream_left = bytes;
-@@ -447,7 +469,7 @@ read_head(int slot, struct head *into)
+@@ -447,7 +481,7 @@ read_head(int slot, struct head *into)
  		return 0;
  	}
  	if (memcmp(h->magic, HEAD_MAGIC, sizeof(h->magic)) != 0 || h->version != HEAD_VERSION ||
@@ -11336,7 +11731,7 @@ index c7fc750..940c70c 100644
  	    h->head_crc != head_checksum(h)) {
  		return 0;
  	}
-@@ -861,9 +883,9 @@ save(void)
+@@ -861,9 +895,9 @@ save(void)
  	}
  	h.crc = stream_crc ^ 0xffffffffu;
  	h.head_crc = head_checksum(&h);
@@ -11348,7 +11743,96 @@ index c7fc750..940c70c 100644
  		return 0;
  	}
  	memset(block, 0, sizeof(block));
-@@ -1362,6 +1384,7 @@ main(int argc, char **argv, char **envp)
+@@ -1196,6 +1230,71 @@ load(void)
+ 	return 1;
+ }
+ 
++/* One-time migration: unpack an RDWVAR archive stored in a regular file directly into /private/var */
++static int
++load_file(const char *archive_path)
++{
++	static uint8_t block[BLOCK];
++	struct stat st;
++	struct head h;
++
++	fd = open(archive_path, O_RDONLY, 0);
++	if (fd < 0) {
++		printf("var_store: load-file %s: %s\n", archive_path, strerror(errno));
++		return 0;
++	}
++	if (fstat(fd, &st) != 0 || st.st_size < BLOCK) {
++		printf("var_store: load-file %s: bad size\n", archive_path);
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	store_at = 0;
++	slot_bytes = st.st_size;
++	if (!device_read(0, block, BLOCK)) {
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	memcpy(&h, block, sizeof(h));
++	if (memcmp(h.magic, HEAD_MAGIC, sizeof(h.magic)) != 0 || h.version != HEAD_VERSION ||
++	    h.bytes > (uint64_t)slot_bytes - BLOCK || h.head_crc != head_checksum(&h)) {
++		printf("var_store: load-file %s: invalid header\n", archive_path);
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	/* Stream from offset 0 regardless of which slot originally wrote the archive */
++	h.slot = 0;
++	printf("var_store: migrating %s (gen %llu, %llu entries, %llu bytes)\n",
++	    archive_path, (unsigned long long)h.generation,
++	    (unsigned long long)h.entries, (unsigned long long)h.bytes);
++	if (!pass(&h, 0)) {
++		printf("var_store: load-file %s: CRC check failed\n", archive_path);
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	if (!pass(&h, 1)) {
++		printf("var_store: load-file %s: unpack failed\n", archive_path);
++		close(fd);
++		fd = -1;
++		return 0;
++	}
++	close(fd);
++	fd = -1;
++	(void)mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0);
++	printf("var_store: migrated %llu dirs, %llu files (%llu bytes), %llu links into /private/var\n",
++	    (unsigned long long)made_dirs, (unsigned long long)made_files,
++	    (unsigned long long)made_bytes, (unsigned long long)made_links);
++	if (short_files != 0) {
++		printf("var_store: migration incomplete: %llu files short (%llu bytes lost)\n",
++		    (unsigned long long)short_files, (unsigned long long)lost_bytes);
++		return 0;
++	}
++	return 1;
++}
++
+ static void
+ show(void)
+ {
+@@ -1267,6 +1366,16 @@ watch(int seconds)
+ 	uint64_t last = 0;
+ 	int asked = 0;
+ 
++	fd = open(DEVICE, O_RDONLY, 0);
++	if (fd >= 0) {
++		int e2 = device_is_ext2(fd);
++		close(fd);
++		fd = -1;
++		if (e2 == 1) {
++			printf("var_store: %s holds an ext2 filesystem; watch exiting cleanly\n", DEVICE);
++			return 1;
++		}
++	}
+ 	fd = open(DEVICE, O_RDWR, 0);
+ 	if (fd < 0) {
+ 		printf("var_store: %s cannot be written (%s): nothing would be saved\n", DEVICE,
+@@ -1362,6 +1471,7 @@ main(int argc, char **argv, char **envp)
  
  	(void)envp;
  	crc_init();
@@ -11356,3 +11840,41 @@ index c7fc750..940c70c 100644
  	if (strcmp(what, "stamp") == 0) {
  		return stamp(argc > 2 ? argv[2] : "/private/var/hakios-stamp") ? 0 : 1;
  	}
+@@ -1376,6 +1486,13 @@ main(int argc, char **argv, char **envp)
+ 	if (already == MAP_FAILED) {
+ 		already = NULL;
+ 	}
++	if (strcmp(what, "load-file") == 0) {
++		if (argc < 3) {
++			printf("var_store: load-file requires a path\n");
++			return 1;
++		}
++		return load_file(argv[2]) ? 0 : 1;
++	}
+ 	if (strcmp(what, "watch") == 0) {
+ 		if (!boot_arg_is("var_store", "1")) {
+ 			printf("var_store: not asked to keep the data volume (var_store=1): nothing to watch\n");
+@@ -1389,6 +1506,23 @@ main(int argc, char **argv, char **envp)
+ 		    strerror(errno));
+ 		return 1;
+ 	}
++	{
++		int e2 = device_is_ext2(fd);
++		if (e2 != 0) {
++			close(fd);
++			if (strcmp(what, "save") == 0 || strcmp(what, "erase") == 0) {
++				printf("var_store: REFUSING to %s over %s on %s\n", what,
++				    e2 > 0 ? "ext2 filesystem" : "unreadable device", DEVICE);
++				return 1;
++			}
++			if (e2 > 0) {
++				printf("var_store: %s holds an ext2 filesystem (mounted directly on /private/var)\n", DEVICE);
++				return 0;
++			}
++			printf("var_store: cannot read header of %s\n", DEVICE);
++			return 1;
++		}
++	}
+ 	if (strcmp(what, "save") == 0) {
+ 		ok = claim() && save();
+ 		release();

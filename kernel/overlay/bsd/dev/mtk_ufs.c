@@ -873,11 +873,24 @@ ufs_find_partition(void)
 	}
 	ufs_blocks_512 = at / 512u;
 
-	/* Unused tail inside system_partition, 1 MiB past system.apfs, for writable storage (minor 1) */
+	/*
+	 * Unused tail inside system_partition for writable storage (minor 1):
+	 *   - On >= 8 GiB partitions (e.g. 16 GiB xnusys), pin minor 1 at an exact 4.0 GiB offset
+	 *     past ufs_lba4k so system.apfs can grow/shrink freely without shifting or clobbering
+	 *     the ext2 filesystem on /dev/ufs0s1 (12.0 GiB permanent writable volume).
+	 *   - On smaller (< 8 GiB) partitions, start 1 MiB past system.apfs as before.
+	 */
 	{
 		uint64_t apfs_end_4k = ufs_lba4k + ((at + UFS_BLOCK - 1u) / UFS_BLOCK);
-		uint64_t data_start = (apfs_end_4k + UFS_DATA_MARGIN_4K + 255ULL) & ~255ULL;
+		uint64_t min_start = (apfs_end_4k + UFS_DATA_MARGIN_4K + 255ULL) & ~255ULL;
+		uint64_t data_start = min_start;
 
+		if (part_blocks >= (8ULL << 30) / UFS_BLOCK) {
+			uint64_t pinned = ufs_lba4k + ((4ULL << 30) / UFS_BLOCK);
+			if (pinned >= min_start) {
+				data_start = pinned;
+			}
+		}
 		if (data_start <= ufs_part_last_4k) {
 			ufs_data_lba4k = data_start;
 			ufs_data_blocks_512 = (ufs_part_last_4k - ufs_data_lba4k + 1ULL) * 8ULL;
@@ -1439,9 +1452,12 @@ mtk_ufs_shutdown_sync(void)
 	}
 }
 
+extern void ext2_sync_all(void) __attribute__((weak));
+
 /*
- * Orderly return hook: if var_store watch registered (kern.hakios.var_save == VAR_SAVE_IDLE),
- * ask it to flush /private/var into /dev/rufs_darwin and wait up to 25 s before halting CPUs.
+ * Orderly return hook: flush any mounted ext2 volumes first (while CPUs and threads are still
+ * alive), and if var_store watch registered (kern.hakios.var_save == VAR_SAVE_IDLE), ask it to
+ * flush /private/var into /dev/rufs_darwin and wait up to 25 s before halting CPUs.
  */
 void
 hakios_var_save_on_return(void)
@@ -1451,9 +1467,13 @@ hakios_var_save_on_return(void)
 	if (ufs_bmajor < 0 || !ufs_write_enabled) {
 		return;
 	}
+	if (ext2_sync_all != NULL) {
+		ext2_sync_all();
+	}
 	lck_mtx_lock(&ufs_var_lock);
 	if (ufs_var_save != VAR_SAVE_IDLE) {
 		lck_mtx_unlock(&ufs_var_lock);
+		mtk_ufs_shutdown_sync();
 		return;
 	}
 	ufs_var_save = VAR_SAVE_WANTED;
