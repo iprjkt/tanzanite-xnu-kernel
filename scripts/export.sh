@@ -16,11 +16,13 @@ cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_audio.c" "$ROOT/kernel/overlay/bsd/d
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_torch.c" "$ROOT/kernel/overlay/bsd/dev/mtk_torch.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_haptic.c" "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c" "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c"
+cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c" "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c" "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c"
 if [ -d "$UPSTREAM/kernel/overlay/bsd/miscfs/ext2" ]; then
 	cp -f "$UPSTREAM/kernel/overlay/bsd/miscfs/ext2/"*.[ch] "$ROOT/kernel/overlay/bsd/miscfs/ext2/"
 fi
 [ -f "$UPSTREAM/tests/ext2_driver_test.c" ] && cp -f "$UPSTREAM/tests/ext2_driver_test.c" "$ROOT/tests/ext2_driver_test.c"
+[ -f "$UPSTREAM/tests/cam_probe_test.c" ] && cp -f "$UPSTREAM/tests/cam_probe_test.c" "$ROOT/tests/cam_probe_test.c"
 [ -f "$UPSTREAM/userland/com.hakios.dropbear.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.dropbear.plist" "$ROOT/userland/com.hakios.dropbear.plist"
 [ -f "$UPSTREAM/userland/com.hakios.jbprep.plist" ] && cp -f "$UPSTREAM/userland/com.hakios.jbprep.plist" "$ROOT/userland/com.hakios.jbprep.plist"
 [ -f "$UPSTREAM/userland/HakiosFreePlace.plist" ] && cp -f "$UPSTREAM/userland/HakiosFreePlace.plist" "$ROOT/userland/HakiosFreePlace.plist"

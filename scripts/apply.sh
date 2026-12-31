@@ -21,11 +21,13 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_torch.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_torch.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_torch.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_haptic.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c"
+[ -f "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c"
 if [ -d "$ROOT/kernel/overlay/bsd/miscfs/ext2" ]; then
     cp -f "$ROOT/kernel/overlay/bsd/miscfs/ext2/"*.[ch] "$UPSTREAM/kernel/overlay/bsd/miscfs/ext2/"
 fi
 [ -f "$ROOT/tests/ext2_driver_test.c" ] && cp -f "$ROOT/tests/ext2_driver_test.c" "$UPSTREAM/tests/ext2_driver_test.c"
+[ -f "$ROOT/tests/cam_probe_test.c" ] && cp -f "$ROOT/tests/cam_probe_test.c" "$UPSTREAM/tests/cam_probe_test.c"
 [ -f "$ROOT/userland/com.hakios.dropbear.plist" ] && cp -f "$ROOT/userland/com.hakios.dropbear.plist" "$UPSTREAM/userland/com.hakios.dropbear.plist"
 [ -f "$ROOT/userland/com.hakios.jbprep.plist" ] && cp -f "$ROOT/userland/com.hakios.jbprep.plist" "$UPSTREAM/userland/com.hakios.jbprep.plist"
 [ -f "$ROOT/userland/HakiosFreePlace.plist" ] && cp -f "$ROOT/userland/HakiosFreePlace.plist" "$UPSTREAM/userland/HakiosFreePlace.plist"

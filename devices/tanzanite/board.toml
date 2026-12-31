@@ -16,7 +16,8 @@ soc = "mt6789"
 #   torch-sc6601:  SouthChip SC6601 sub-PMIC LED flashlight on I2C5 @ 0x61 (torch=3)
 #   haptic-mt6358: MT6366/MT6358 PMIC LDO_VIBR vibration/haptic motor over pwrap (haptic=5)
 #   backlight-mtk-dsi: MT6789 DSI0 VM_CMD AMOLED brightness adjust on 0x14013000 (backlight=1)
-features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57", "ufs-ufshci", "connsys-mt6631", "audio-mt6789", "usb-musb", "torch-sc6601", "haptic-mt6358", "backlight-mtk-dsi"]
+#   camera-mt6789: MT6789 multi-sensor camera M1 power/MCLK/I2C probe on i2c2/i2c4/i2c8 (mtk_cam=1)
+features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57", "ufs-ufshci", "connsys-mt6631", "audio-mt6789", "usb-musb", "torch-sc6601", "haptic-mt6358", "backlight-mtk-dsi", "camera-mt6789"]
 
 [loader]
 kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
