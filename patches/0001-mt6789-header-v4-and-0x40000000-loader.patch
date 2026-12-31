@@ -3914,7 +3914,7 @@ index a4b83b2..ffbce88 100644
  			ret = kIOReturnNotFound;
  		}
 diff --git a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-index 873d0d4..249cdb3 100644
+index 873d0d4..8718b3d 100644
 --- a/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/kernel/overlay/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 @@ -300,7 +300,11 @@ class IOMobileFramebuffer : public IOService
@@ -4922,7 +4922,7 @@ index 873d0d4..249cdb3 100644
  	}
  	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
  }
-@@ -2063,6 +2579,147 @@ publishAccelerator(IOService * provider)
+@@ -2063,6 +2579,230 @@ publishAccelerator(IOService * provider)
  	OSSafeReleaseNULL(accelerator);
  }
  
@@ -4940,12 +4940,83 @@ index 873d0d4..249cdb3 100644
 +{
 +	OSDeclareDefaultStructors(AppleARMBacklight);
 +
++private:
++	uint32_t slider_level = 0;
++
 +public:
++	static uint32_t sliderToHw(uint32_t slider);
++	static uint32_t hwToSlider(uint32_t hw);
 +	void publishBrightnessParam(uint32_t level);
 +	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
 +};
 +
 +OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++/*
++ * Map iOS linear CoreBrightness slider values (min..max) to perceptual AMOLED hardware levels.
++ * On o7_38_0c_0a_dsc_vdo, 0..2047 is Normal mode (~600 nits) and 2048..4095 is outdoor HBM
++ * (~1800 nits). A pure-integer gamma ~2.75 blend (t^2 + 3*t^3)/4 keeps 25% comfortable indoor
++ * (~6.6% normal), 50% at ~32% normal, 75% at ~92% normal, and engages HBM only above ~78%.
++ */
++uint32_t
++AppleARMBacklight::sliderToHw(uint32_t slider)
++{
++	uint32_t min_l = mtk_backlight_min();
++	uint32_t max_l = mtk_backlight_max();
++
++	if (slider == 0u) {
++		return 0u;
++	}
++	if (slider <= min_l || max_l <= min_l) {
++		return min_l;
++	}
++	if (slider >= max_l) {
++		return max_l;
++	}
++
++	uint64_t span = (uint64_t)(max_l - min_l);
++	uint64_t num = (uint64_t)(slider - min_l);
++	uint64_t t2 = (num * num) / span;
++	uint64_t t3 = (t2 * num) / span;
++	uint32_t hw = min_l + (uint32_t)((t2 + 3ULL * t3 + 2ULL) / 4ULL);
++
++	if (hw < min_l) {
++		hw = min_l;
++	}
++	if (hw > max_l) {
++		hw = max_l;
++	}
++	return hw;
++}
++
++uint32_t
++AppleARMBacklight::hwToSlider(uint32_t hw)
++{
++	uint32_t min_l = mtk_backlight_min();
++	uint32_t max_l = mtk_backlight_max();
++
++	if (hw == 0u) {
++		return 0u;
++	}
++	if (hw <= min_l || max_l <= min_l) {
++		return min_l;
++	}
++	if (hw >= max_l) {
++		return max_l;
++	}
++
++	uint32_t lo = min_l;
++	uint32_t hi = max_l;
++	while (lo < hi) {
++		uint32_t mid = lo + ((hi - lo) >> 1);
++		if (sliderToHw(mid) < hw) {
++			lo = mid + 1u;
++		} else {
++			hi = mid;
++		}
++	}
++	return lo;
++}
 +
 +static bool
 +extractBrightnessValue(OSObject * obj, uint32_t * out)
@@ -4975,6 +5046,7 @@ index 873d0d4..249cdb3 100644
 +void
 +AppleARMBacklight::publishBrightnessParam(uint32_t level)
 +{
++	slider_level = level;
 +	OSDictionary * params = OSDictionary::withCapacity(1);
 +	OSDictionary * brt = OSDictionary::withCapacity(3);
 +	OSNumber * nMin = OSNumber::withNumber((unsigned long long) mtk_backlight_min(), 32);
@@ -5036,13 +5108,21 @@ index 873d0d4..249cdb3 100644
 +			it->release();
 +		}
 +		logged++;
-+		hakios_keep("AppleARMBacklight: #%u setProperties(%s) keys=[%s] got=%u val=%u",
-+		    logged, who, kbuf, got ? 1u : 0u, level);
++		hakios_keep("AppleARMBacklight: #%u setProperties(%s) keys=[%s] got=%u slider=%u hw=%u",
++		    logged, who, kbuf, got ? 1u : 0u, level, got ? sliderToHw(level) : 0u);
 +	}
 +
 +	if (got) {
-+		(void) mtk_backlight_set(level);
-+		publishBrightnessParam(mtk_backlight_get());
++		uint32_t min_l = mtk_backlight_min();
++		uint32_t max_l = mtk_backlight_max();
++		uint32_t clamped = level > max_l ? max_l : level;
++		uint32_t hw = sliderToHw(clamped);
++
++		(void) mtk_backlight_set(hw);
++		if (clamped == 0u && mtk_backlight_get() >= min_l) {
++			clamped = min_l;
++		}
++		publishBrightnessParam(clamped);
 +	}
 +	return kIOReturnSuccess;
 +}
@@ -5056,13 +5136,16 @@ index 873d0d4..249cdb3 100644
 +	AppleARMBacklight * bl = OSTypeAlloc(AppleARMBacklight);
 +
 +	if (bl != NULL && bl->init() && bl->attach(provider)) {
++		uint32_t init_hw = mtk_backlight_get();
++		uint32_t init_slider = AppleARMBacklight::hwToSlider(init_hw);
++
 +		bl->setName("backlight");
 +		bl->setProperty("backlight-control", kOSBooleanTrue);
 +		bl->setProperty("ignore-IOMFB", kOSBooleanTrue);
-+		bl->publishBrightnessParam(mtk_backlight_get());
++		bl->publishBrightnessParam(init_slider);
 +		bl->registerService();
-+		hakios_keep("AppleARMBacklight: registered (min=%u max=%u init=%u)",
-+		    mtk_backlight_min(), mtk_backlight_max(), mtk_backlight_get());
++		hakios_keep("AppleARMBacklight: registered (min=%u max=%u init_hw=%u init_slider=%u)",
++		    mtk_backlight_min(), mtk_backlight_max(), init_hw, init_slider);
 +	}
 +	OSSafeReleaseNULL(bl);
 +}
@@ -5070,7 +5153,7 @@ index 873d0d4..249cdb3 100644
  /*
   * A picture from inside the kernel (the GPU driver's first ones): rows of 32-bit pixels, put at
   * the top left corner of the panel as they are and cut to its size.
-@@ -2103,6 +2760,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
+@@ -2103,6 +2843,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
  	if (fb->start(provider)) {
  		publishDisplayNode();
  		publishAccelerator(provider);

@@ -64,11 +64,11 @@ static UIWindow *gCCFixPowerWindow = nil;
 static NSMutableSet<NSString *> *gCCFixHiddenFixed = nil;
 static NSMutableSet<NSString *> *gCCFixStockFixedIds = nil;
 static NSHashTable<UIGestureRecognizer *> *gCCFixDisabledEditGestures = nil;
-static __weak UIView *gCCFixDismissingConnContainer = nil;
-static BOOL gCCFixDismissingConnectivity = NO;
+static BOOL gCCFixConnectivityModalExpanded = NO;
 static BOOL gCCFixNowPlayingModalExpanded = NO;
-static BOOL gCCFixNowPlayingDismissAnimated = NO;
 static BOOL gCCFixIsEditing = NO;
+static BOOL gCCFixActiveModulePan = NO;
+static BOOL gCCFixActiveResizePan = NO;
 static BOOL gCCFixInModulePanBegan = NO;
 static BOOL gCCFixInFlexibleResize = NO;
 static BOOL gCCFixInstalled = NO;
@@ -79,11 +79,6 @@ static BOOL gCCFixMRUCCViewHooked = NO;
 static BOOL gCCFixConnHooked = NO;
 static BOOL gCCFixSlidersHooked = NO;
 static BOOL gCCFixOverlayCloseHooked = NO;
-static BOOL gCCFixCollectionCloseHooked = NO;
-static BOOL gCCFixPresDismissHooked = NO;
-static BOOL gCCFixDetailPresDismissHooked = NO;
-static BOOL gCCFixClickDismissHooked = NO;
-static BOOL gCCFixContentContainerHooked = NO;
 static BOOL gCCFixFixedModulesHooked = NO;
 static BOOL gCCFixCCStateHooked = NO;
 static uintptr_t gCCFixCCAsterBase = 0;
@@ -133,10 +128,8 @@ static UIView *(*orig_mruSliderHitTest)(UIView *, SEL, CGPoint, UIEvent *);
 static void (*orig_willOpenExpanded)(id, SEL, id, id);
 static void (*orig_didCloseExpanded)(id, SEL, id, id);
 static void (*orig_collectionWillCloseExpanded)(id, SEL, id, id);
-static void (*orig_presDismissWillBegin)(UIPresentationController *, SEL);
-static void (*orig_detailPresDismissWillBegin)(UIPresentationController *, SEL);
-static void (*orig_clickDismiss)(id, SEL, BOOL);
-static void (*orig_contentContainerLayout)(UIView *, SEL);
+static void (*orig_containerPresDismissWillBegin)(id, SEL);
+static BOOL gCCFixDismissBypassHooked = NO;
 
 /* ---- Utility helpers ---- */
 
@@ -154,7 +147,10 @@ static void ccfix_findCCAsterImage(void) {
                 /* Verify exact expected CCAster binary instructions before touching private offsets */
                 uint32_t i1 = *(const uint32_t *)(base + 0x24c04);
                 uint32_t i2 = *(const uint32_t *)(base + 0x3e5e8);
-                gCCFixCCAsterVerified = (i1 == 0xd65f03c0u && i2 == 0x394a2908u);
+                uint32_t i3 = *(const uint32_t *)(base + 0x5b47c);
+                uint32_t i4 = *(const uint32_t *)(base + 0x5a598);
+                gCCFixCCAsterVerified = (i1 == 0xd65f03c0u && i2 == 0x394a2908u &&
+                                         i3 == 0x394c8508u && i4 == 0xf9428108u);
             }
             break;
         }
@@ -164,13 +160,29 @@ static void ccfix_findCCAsterImage(void) {
 static void ccfix_healCCAsterStuckFlags(BOOL clearExpanded) {
     ccfix_findCCAsterImage();
     if (!gCCFixCCAsterVerified) return;
+    /*
+     * CCAster global transient gesture/modal latches verified against CCAster.dylib:
+     *   0xa3260 = isDraggingModule        (checked by shouldReceiveTouch / ShouldBegin)
+     *   0xa3263 = isExpandedModule        (checked by shouldReceiveTouch / ShouldBegin)
+     *   0xa3288 = isPagePanning           (checked by modulePanned:)
+     *   0xa3289 = isResizingModule        (checked by shouldReceiveTouch / ShouldBegin)
+     *   0xa328a = isPageAnimating         (checked by modulePanned:)
+     *   0xa328b = isExpandingOrDismissing (cleared on expand/dismiss completion)
+     *   0xa32d9 = isPresentationPanning   (checked by modulePanned:)
+     */
+    uint8_t *p260 = (uint8_t *)(gCCFixCCAsterBase + 0xa3260);
     uint8_t *p263 = (uint8_t *)(gCCFixCCAsterBase + 0xa3263);
     uint8_t *p288 = (uint8_t *)(gCCFixCCAsterBase + 0xa3288);
+    uint8_t *p289 = (uint8_t *)(gCCFixCCAsterBase + 0xa3289);
     uint8_t *p28a = (uint8_t *)(gCCFixCCAsterBase + 0xa328a);
+    uint8_t *p28b = (uint8_t *)(gCCFixCCAsterBase + 0xa328b);
     uint8_t *p2d9 = (uint8_t *)(gCCFixCCAsterBase + 0xa32d9);
+    if (!gCCFixActiveModulePan && *p260) *p260 = 0;
     if (clearExpanded && *p263) *p263 = 0;
     if (*p288) *p288 = 0;
+    if (!gCCFixActiveResizePan && *p289) *p289 = 0;
     if (*p28a) *p28a = 0;
+    if (clearExpanded && *p28b) *p28b = 0;
     if (*p2d9) *p2d9 = 0;
 }
 
@@ -1426,7 +1438,25 @@ static void hook_mruLayoutSubviews(UIView *self, SEL _cmd) {
     }
 }
 
-/* ---- Responsive Connectivity 4x2 / 4x4 / 4x6 layout + clean collapse ---- */
+/* ---- Responsive Connectivity 4x2 / 4x4 / 4x6 layout + clean modal tracking ---- */
+
+static BOOL ccfix_isInGridCollectionOnly(UIView *view) {
+    UIView *v = view;
+    BOOL inGrid = NO;
+    NSUInteger depth = 0;
+    while (v && depth < 18) {
+        NSString *cls = NSStringFromClass(v.class);
+        if ([cls containsString:@"TransitionView"] || [cls containsString:@"Presentation"]) {
+            return NO;
+        }
+        if ([cls isEqualToString:@"CCUIModuleCollectionView"]) {
+            inGrid = YES;
+        }
+        v = v.superview;
+        depth++;
+    }
+    return inGrid;
+}
 
 static void hook_connViewDidLayout(UIViewController *self, SEL _cmd) {
     if (orig_connViewDidLayout) {
@@ -1435,9 +1465,26 @@ static void hook_connViewDidLayout(UIViewController *self, SEL _cmd) {
     if (![NSStringFromClass(self.class) isEqualToString:@"CCUIConnectivityModuleViewController"]) {
         return;
     }
+    if (gCCFixConnectivityModalExpanded) return;
     BOOL expanded = NO;
     @try { expanded = [[self valueForKey:@"_expanded"] boolValue]; } @catch (__unused NSException *e) {}
     if (expanded || !self.view) return;
+    /* Never reflow during expanded modal presentation/dismissal transitions! */
+    if (!ccfix_isInGridCollectionOnly(self.view)) return;
+
+    UIViewController *p = self.parentViewController;
+    while (p) {
+        if ([NSStringFromClass(p.class) containsString:@"ContentModuleContainerViewController"]) {
+            @try {
+                id exp = [p valueForKey:@"expanded"];
+                if ([exp respondsToSelector:@selector(boolValue)] && [exp boolValue]) {
+                    return;
+                }
+            } @catch (__unused NSException *e) {}
+            break;
+        }
+        p = p.parentViewController;
+    }
 
     CGRect b = self.view.bounds;
     CGFloat W = b.size.width;
@@ -1479,26 +1526,6 @@ static void hook_connViewDidLayout(UIViewController *self, SEL _cmd) {
     }
 }
 
-static void ccfix_setConnectivityPlattersHidden(UIView *root, BOOL hide, NSUInteger depth) {
-    if (!root || depth > 6) return;
-    CGSize screenSz = UIScreen.mainScreen.bounds.size;
-    BOOL isFullscreen = (root.bounds.size.width >= screenSz.width - 8.0 &&
-                         root.bounds.size.height >= screenSz.height - 8.0);
-    NSString *cls = NSStringFromClass(root.class);
-    if (!isFullscreen &&
-        ([cls containsString:@"MTMaterialView"] ||
-         [cls containsString:@"ContentModuleBackgroundView"])) {
-        if (!hide || root.bounds.size.width > 180.0 || root.bounds.size.height > 180.0) {
-            root.hidden = hide;
-            root.alpha = hide ? 0.0 : 1.0;
-            root.layer.opacity = hide ? 0.0f : 1.0f;
-        }
-    }
-    for (UIView *sub in root.subviews) {
-        ccfix_setConnectivityPlattersHidden(sub, hide, depth + 1);
-    }
-}
-
 static BOOL ccfix_isNowPlayingObj(id obj) {
     if (!obj) return NO;
     NSString *mid = ccfix_baseIdentifier(ccfix_moduleIdentifier(obj));
@@ -1530,267 +1557,14 @@ static BOOL ccfix_isConnectivityObj(id obj) {
     return NO;
 }
 
-static void ccfix_beginConnectivityDismissSuppression(id moduleObj) {
-    gCCFixDismissingConnectivity = YES;
-    if ([moduleObj isKindOfClass:[UIViewController class]]) {
-        UIViewController *vc = (UIViewController *)moduleObj;
-        if (vc.isViewLoaded && vc.view) {
-            gCCFixDismissingConnContainer = vc.view;
-            ccfix_setConnectivityPlattersHidden(vc.view, YES, 0);
-            if (vc.view.superview &&
-                [NSStringFromClass(vc.view.superview.class) containsString:@"Transition"]) {
-                ccfix_setConnectivityPlattersHidden(vc.view.superview, YES, 0);
-            }
-        }
-    }
-    @try {
-        id ccv = [moduleObj valueForKey:@"contentContainerView"];
-        if ([ccv isKindOfClass:[UIView class]]) {
-            ccfix_setConnectivityPlattersHidden((UIView *)ccv, YES, 0);
-        }
-    } @catch (__unused NSException *e) {}
-}
-
-static void ccfix_endConnectivityDismissSuppression(id moduleObj) {
-    gCCFixDismissingConnectivity = NO;
-    UIView *v = nil;
-    if ([moduleObj isKindOfClass:[UIViewController class]]) {
-        UIViewController *vc = (UIViewController *)moduleObj;
-        if (vc.isViewLoaded) v = vc.view;
-    }
-    if (!v) v = gCCFixDismissingConnContainer;
-    if (v) {
-        ccfix_setConnectivityPlattersHidden(v, NO, 0);
-    }
-    @try {
-        id ccv = [moduleObj valueForKey:@"contentContainerView"];
-        if ([ccv isKindOfClass:[UIView class]]) {
-            ccfix_setConnectivityPlattersHidden((UIView *)ccv, NO, 0);
-        }
-    } @catch (__unused NSException *e) {}
-    gCCFixDismissingConnContainer = nil;
-}
-
 static void hook_willOpenExpanded(id self, SEL _cmd, id collectionVC, id moduleObj) {
     if (ccfix_isNowPlayingObj(moduleObj)) {
         gCCFixNowPlayingModalExpanded = YES;
-        gCCFixNowPlayingDismissAnimated = NO;
     } else if (ccfix_isConnectivityObj(moduleObj)) {
-        gCCFixDismissingConnectivity = NO;
+        gCCFixConnectivityModalExpanded = YES;
     }
     if (orig_willOpenExpanded) {
         orig_willOpenExpanded(self, _cmd, collectionVC, moduleObj);
-    }
-}
-
-static void hook_collectionWillCloseExpanded(id self, SEL _cmd, id containerObj, id expandedModule) {
-    BOOL isConn = ccfix_isConnectivityObj(containerObj) || ccfix_isConnectivityObj(expandedModule);
-    if (isConn) {
-        ccfix_beginConnectivityDismissSuppression(containerObj);
-    }
-    if (orig_collectionWillCloseExpanded) {
-        orig_collectionWillCloseExpanded(self, _cmd, containerObj, expandedModule);
-    }
-    if (isConn) {
-        ccfix_beginConnectivityDismissSuppression(containerObj);
-        __weak id weakObj = containerObj;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (gCCFixDismissingConnectivity) {
-                ccfix_endConnectivityDismissSuppression(weakObj);
-            }
-        });
-    }
-}
-
-static UIView *ccfix_findNowPlayingExpandedCard(UIView *root, NSUInteger depth) {
-    if (!root || depth > 6) return nil;
-    NSString *cls = NSStringFromClass(root.class);
-    if ([cls isEqualToString:@"MRUNowPlayingView"] || [cls isEqualToString:@"CCUIContentModuleContentContainerView"]) {
-        if (root.bounds.size.width >= 200.0 && root.bounds.size.height >= 200.0) {
-            return root;
-        }
-    }
-    for (UIView *sub in root.subviews) {
-        UIView *found = ccfix_findNowPlayingExpandedCard(sub, depth + 1);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static UIView *ccfix_findModuleGridView(NSString *targetBaseID) {
-    if (!gCCFixOverlay) return nil;
-    for (UIViewController *mod in ccfix_collectModules(gCCFixOverlay)) {
-        if ([ccfix_baseIdentifier(ccfix_moduleIdentifier(mod)) isEqualToString:targetBaseID]) {
-            if (mod.isViewLoaded && mod.view) return mod.view;
-        }
-    }
-    return nil;
-}
-
-static void ccfix_hideNewWindowPlatters(UIWindow *win, NSSet<UIView *> *beforeWinSubs) {
-    if (!win || !beforeWinSubs) return;
-    for (UIView *sub in win.subviews) {
-        if ([beforeWinSubs containsObject:sub]) continue;
-        NSString *cls = NSStringFromClass(sub.class);
-        if ([cls containsString:@"MTMaterialView"] ||
-            [sub isKindOfClass:[UIVisualEffectView class]] ||
-            [cls containsString:@"LowBlur"] ||
-            [cls containsString:@"Backdrop"]) {
-            [sub.layer removeAllAnimations];
-            sub.hidden = YES;
-            sub.alpha = 0.0;
-            sub.layer.opacity = 0.0f;
-        } else {
-            ccfix_setConnectivityPlattersHidden(sub, YES, 0);
-        }
-    }
-}
-
-static void ccfix_animateNowPlayingDismissFromView(UIWindow *win, UIView *presView) {
-    if (gCCFixNowPlayingDismissAnimated || !win || !presView) return;
-    UIView *tileView = ccfix_findModuleGridView(kCCFixNowPlayingID);
-    if (!tileView || !tileView.superview) return;
-
-    CGRect dstRect = [tileView.superview convertRect:tileView.frame toView:win];
-    if (CGRectIsEmpty(dstRect) || dstRect.size.width < 40.0 || dstRect.size.height < 40.0) return;
-
-    UIView *cardView = ccfix_findNowPlayingExpandedCard(presView, 0) ?: presView;
-    CGRect srcRect = [cardView convertRect:cardView.bounds toView:win];
-    if (CGRectIsEmpty(srcRect)) return;
-    if (srcRect.size.width < dstRect.size.width + 20.0 && srcRect.size.height < dstRect.size.height + 20.0) {
-        return;
-    }
-
-    UIView *snap = [cardView snapshotViewAfterScreenUpdates:NO];
-    if (!snap) return;
-    gCCFixNowPlayingDismissAnimated = YES;
-    ccfix_stripBlurEffectsInProxy(snap, 0);
-    snap.frame = srcRect;
-    snap.layer.cornerRadius = 38.0;
-    snap.layer.cornerCurve = kCACornerCurveContinuous;
-    snap.clipsToBounds = YES;
-    snap.userInteractionEnabled = NO;
-    snap.layer.shouldRasterize = YES;
-    snap.layer.rasterizationScale = UIScreen.mainScreen.scale;
-    [win addSubview:snap];
-
-    presView.alpha = 0.0;
-    presView.hidden = YES;
-    __weak UIView *weakPresView = presView;
-
-    CGFloat sx = dstRect.size.width / MAX(1.0, srcRect.size.width);
-    CGFloat sy = dstRect.size.height / MAX(1.0, srcRect.size.height);
-    CGPoint dstCenter = CGPointMake(CGRectGetMidX(dstRect), CGRectGetMidY(dstRect));
-
-    [UIView animateWithDuration:0.32
-                          delay:0.0
-         usingSpringWithDamping:0.88
-          initialSpringVelocity:0.0
-                        options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        snap.center = dstCenter;
-        snap.transform = CGAffineTransformMakeScale(sx, sy);
-        snap.layer.cornerRadius = 22.0 / MAX(0.35, MIN(sx, sy));
-    } completion:^(__unused BOOL finished) {
-        [snap removeFromSuperview];
-        UIView *pv = weakPresView;
-        if (pv) {
-            pv.hidden = NO;
-            pv.alpha = 1.0;
-        }
-    }];
-    [UIView animateWithDuration:0.14
-                          delay:0.18
-                        options:UIViewAnimationOptionCurveEaseOut
-                     animations:^{
-        snap.alpha = 0.0;
-        UIView *pv = weakPresView;
-        if (pv) {
-            pv.hidden = NO;
-            pv.alpha = 1.0;
-        }
-    } completion:nil];
-}
-
-static void ccfix_handlePresentationDismiss(UIPresentationController *self, SEL _cmd,
-                                            void (*origFn)(UIPresentationController *, SEL)) {
-    BOOL isConn = gCCFixDismissingConnectivity ||
-                  ccfix_isConnectivityObj(self.presentedViewController);
-    BOOL isNP = !isConn && (gCCFixNowPlayingModalExpanded ||
-                            ccfix_isNowPlayingObj(self.presentedViewController));
-    UIWindow *win = self.containerView.window ?: gCCFixOverlay.view.window;
-    NSSet<UIView *> *beforeWinSubs = (isConn && win) ? [NSSet setWithArray:win.subviews] : nil;
-
-    if (isNP && self.presentedViewController.isViewLoaded) {
-        ccfix_animateNowPlayingDismissFromView(win, self.presentedViewController.view);
-    }
-    if (origFn) {
-        origFn(self, _cmd);
-    }
-    if (isConn) {
-        gCCFixDismissingConnectivity = YES;
-        if (self.presentedViewController) {
-            ccfix_beginConnectivityDismissSuppression(self.presentedViewController);
-        }
-        if (self.containerView) {
-            ccfix_setConnectivityPlattersHidden(self.containerView, YES, 0);
-        }
-        ccfix_hideNewWindowPlatters(win, beforeWinSubs);
-    }
-}
-
-static void hook_presDismissWillBegin(UIPresentationController *self, SEL _cmd) {
-    ccfix_handlePresentationDismiss(self, _cmd, orig_presDismissWillBegin);
-}
-
-static void hook_detailPresDismissWillBegin(UIPresentationController *self, SEL _cmd) {
-    ccfix_handlePresentationDismiss(self, _cmd, orig_detailPresDismissWillBegin);
-}
-
-static void hook_clickDismiss(id self, SEL _cmd, BOOL isInterruption) {
-    UIViewController *presVC = nil;
-    @try {
-        id pres = [self valueForKey:@"presentation"];
-        id vc = [pres valueForKey:@"viewController"];
-        if ([vc isKindOfClass:[UIViewController class]]) presVC = (UIViewController *)vc;
-    } @catch (__unused NSException *e) {}
-
-    BOOL isConn = gCCFixDismissingConnectivity || ccfix_isConnectivityObj(presVC);
-    BOOL isNP = !isConn && (gCCFixNowPlayingModalExpanded || ccfix_isNowPlayingObj(presVC));
-    UIWindow *win = (presVC.isViewLoaded ? presVC.view.window : nil) ?: gCCFixOverlay.view.window;
-    NSSet<UIView *> *beforeWinSubs = (isConn && win) ? [NSSet setWithArray:win.subviews] : nil;
-
-    if (isNP && presVC.isViewLoaded) {
-        ccfix_animateNowPlayingDismissFromView(win, presVC.view);
-    }
-    if (orig_clickDismiss) {
-        orig_clickDismiss(self, _cmd, isInterruption);
-    }
-    if (isConn) {
-        gCCFixDismissingConnectivity = YES;
-        if (presVC) {
-            ccfix_beginConnectivityDismissSuppression(presVC);
-        }
-        ccfix_hideNewWindowPlatters(win, beforeWinSubs);
-        if (win) {
-            /* Also catch any dark platter inside UITransitionView added during long-press click dismissal */
-            for (UIView *sub in win.subviews) {
-                if ([NSStringFromClass(sub.class) containsString:@"Transition"]) {
-                    ccfix_setConnectivityPlattersHidden(sub, YES, 0);
-                }
-            }
-        }
-    }
-}
-
-static void hook_contentContainerLayout(UIView *self, SEL _cmd) {
-    if (orig_contentContainerLayout) {
-        orig_contentContainerLayout(self, _cmd);
-    }
-    if (!gCCFixDismissingConnectivity) return;
-    if (self.bounds.size.width > 220.0 || self.bounds.size.height > 220.0 ||
-        (gCCFixDismissingConnContainer && [self isDescendantOfView:gCCFixDismissingConnContainer])) {
-        ccfix_setConnectivityPlattersHidden(self, YES, 0);
     }
 }
 
@@ -1800,9 +1574,87 @@ static void hook_didCloseExpanded(id self, SEL _cmd, id collectionVC, id moduleO
     }
     if (ccfix_isNowPlayingObj(moduleObj)) {
         gCCFixNowPlayingModalExpanded = NO;
-        gCCFixNowPlayingDismissAnimated = NO;
-    } else if (ccfix_isConnectivityObj(moduleObj) || gCCFixDismissingConnectivity) {
-        ccfix_endConnectivityDismissSuppression(moduleObj);
+    } else if (ccfix_isConnectivityObj(moduleObj)) {
+        gCCFixConnectivityModalExpanded = NO;
+    }
+}
+
+static void hook_collectionWillCloseExpanded(id self, SEL _cmd, id containerVC, id moduleObj) {
+    ccfix_findCCAsterImage();
+    if (gCCFixCCAsterVerified &&
+        (ccfix_isNowPlayingObj(moduleObj) || ccfix_isNowPlayingObj(containerVC))) {
+        typedef void (*WillCloseFn)(id, SEL, id, id);
+        WillCloseFn appleOrig = *(const WillCloseFn *)(gCCFixCCAsterBase + 0xa3500);
+        if (appleOrig && appleOrig != orig_collectionWillCloseExpanded) {
+            /*
+             * Bypass CCAster's custom Media Player close hack (0x59cf4..0x5a698) which:
+             *  - creates a separate overlay UIWindow with white-flashing Metal snapshots,
+             *  - prematurely calls didTransitionToExpandedContentMode:NO + setLayout:0 BEFORE
+             *    Apple's dismissal transition begins (corrupting subsequent Media expands into
+             *    a fullscreen stretched layout), and
+             *  - hides presentedVC.view so Apple's native spring shrink animation cannot run.
+             */
+            UIViewController *overlay = gCCFixOverlay;
+            Class coordCls = NSClassFromString(@"CCAsterCoordinator");
+            SEL sharedSel = NSSelectorFromString(@"shared");
+            id coord = (coordCls && [coordCls respondsToSelector:sharedSel])
+                           ? ((id (*)(id, SEL))objc_msgSend)(coordCls, sharedSel)
+                           : nil;
+            if (coord && overlay) {
+                SEL dupSel = NSSelectorFromString(@"animateOwnedDuplicateHostForOverlay:presented:");
+                if ([coord respondsToSelector:dupSel]) {
+                    ((void (*)(id, SEL, id, BOOL))objc_msgSend)(coord, dupSel, overlay, YES);
+                }
+                SEL qaSel = NSSelectorFromString(@"setQuickAccessButtonsHidden:forOverlay:animated:");
+                if ([coord respondsToSelector:qaSel]) {
+                    ((void (*)(id, SEL, BOOL, id, BOOL))objc_msgSend)(coord, qaSel, NO, overlay, YES);
+                }
+                SEL indSel = NSSelectorFromString(@"updatePageIndicatorsForOverlay:");
+                if ([coord respondsToSelector:indSel]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(coord, indSel, overlay);
+                }
+                SEL radSel = NSSelectorFromString(@"applyClosingCompactRadiusToModule:overlay:sourceObject:");
+                if ([coord respondsToSelector:radSel]) {
+                    ((void (*)(id, SEL, id, id, id))objc_msgSend)(coord, radSel, containerVC, overlay, moduleObj);
+                }
+            }
+            appleOrig(self, _cmd, containerVC, moduleObj);
+            return;
+        }
+    }
+    if (orig_collectionWillCloseExpanded) {
+        orig_collectionWillCloseExpanded(self, _cmd, containerVC, moduleObj);
+    }
+}
+
+static void hook_containerPresDismissWillBegin(id self, SEL _cmd) {
+    ccfix_findCCAsterImage();
+    BOOL bypassConn = NO;
+    if (gCCFixCCAsterVerified) {
+        UIViewController *presented = nil;
+        @try { presented = [self valueForKey:@"presentedViewController"]; } @catch (__unused NSException *e) {}
+        if (ccfix_isConnectivityObj(presented)) {
+            bypassConn = YES;
+        }
+    }
+    if (bypassConn) {
+        /*
+         * Setting CCAster's 0xa3321 latch around dismissalTransitionWillBegin makes CCAster's
+         * hook (0x5b47c) jump directly to Apple's original CCUIContentModuleContainerPresentationController
+         * dismissal spring animation (0x5bb54), skipping CCAster's broken full-screen snapshot
+         * fade-out overlay window.
+         */
+        uint8_t *p321 = (uint8_t *)(gCCFixCCAsterBase + 0xa3321);
+        uint8_t prev = *p321;
+        *p321 = 1;
+        if (orig_containerPresDismissWillBegin) {
+            orig_containerPresDismissWillBegin(self, _cmd);
+        }
+        *p321 = prev;
+        return;
+    }
+    if (orig_containerPresDismissWillBegin) {
+        orig_containerPresDismissWillBegin(self, _cmd);
     }
 }
 
@@ -2395,9 +2247,9 @@ static void hook_pagePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
 
 static void hook_setEditPresentation(id self, SEL _cmd, BOOL editing, UIViewController *overlay, BOOL animated) {
     gCCFixIsEditing = editing;
-    if (editing) {
-        ccfix_healCCAsterStuckFlags(YES);
-    }
+    gCCFixActiveModulePan = NO;
+    gCCFixActiveResizePan = NO;
+    ccfix_healCCAsterStuckFlags(YES);
     if (orig_setEditPresentation) {
         orig_setEditPresentation(self, _cmd, editing, overlay, animated);
     }
@@ -2406,9 +2258,9 @@ static void hook_setEditPresentation(id self, SEL _cmd, BOOL editing, UIViewCont
 
 static void hook_setEditing(id self, SEL _cmd, BOOL editing) {
     gCCFixIsEditing = editing;
-    if (editing) {
-        ccfix_healCCAsterStuckFlags(YES);
-    }
+    gCCFixActiveModulePan = NO;
+    gCCFixActiveResizePan = NO;
+    ccfix_healCCAsterStuckFlags(YES);
     if (orig_setEditing) {
         orig_setEditing(self, _cmd, editing);
     }
@@ -2417,7 +2269,9 @@ static void hook_setEditing(id self, SEL _cmd, BOOL editing) {
 
 static void hook_dismissEditing(id self, SEL _cmd) {
     gCCFixIsEditing = NO;
-    ccfix_healCCAsterStuckFlags(NO);
+    gCCFixActiveModulePan = NO;
+    gCCFixActiveResizePan = NO;
+    ccfix_healCCAsterStuckFlags(YES);
     if (orig_dismissEditing) {
         orig_dismissEditing(self, _cmd);
     }
@@ -2434,11 +2288,11 @@ static void hook_ccDidChangeState(id self, SEL _cmd, id ccVC, NSUInteger state) 
     if (state == 0) {
         /* Control Center fully dismissed: guarantee zero stuck edit/expand/gesture flags */
         gCCFixIsEditing = NO;
+        gCCFixActiveModulePan = NO;
+        gCCFixActiveResizePan = NO;
         gCCFixInFlexibleResize = NO;
-        gCCFixDismissingConnectivity = NO;
+        gCCFixConnectivityModalExpanded = NO;
         gCCFixNowPlayingModalExpanded = NO;
-        gCCFixNowPlayingDismissAnimated = NO;
-        gCCFixDismissingConnContainer = nil;
         ccfix_healCCAsterStuckFlags(YES);
         if (gCCFixPowerOverlay || gCCFixPowerWindow) {
             [gCCFixPowerOverlay removeFromSuperview];
@@ -2475,11 +2329,22 @@ static void hook_applyEditingToModule(id self, SEL _cmd, UIViewController *modul
 }
 
 static void hook_resizePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
-    if (gesture.state == UIGestureRecognizerStateBegan) {
+    UIGestureRecognizerState st = gesture.state;
+    if (st == UIGestureRecognizerStateBegan) {
+        gCCFixActiveResizePan = NO;
         ccfix_healCCAsterStuckFlags(YES);
+        gCCFixActiveResizePan = YES;
+    } else if (st == UIGestureRecognizerStateChanged) {
+        gCCFixActiveResizePan = YES;
     }
     if (orig_resizePanned) {
         orig_resizePanned(self, _cmd, gesture);
+    }
+    if (st == UIGestureRecognizerStateEnded ||
+        st == UIGestureRecognizerStateCancelled ||
+        st == UIGestureRecognizerStateFailed) {
+        gCCFixActiveResizePan = NO;
+        ccfix_healCCAsterStuckFlags(NO);
     }
 }
 
@@ -2488,6 +2353,9 @@ static BOOL hook_shouldReceiveTouch(id self, SEL _cmd, UIGestureRecognizer *gest
         return NO;
     }
     if (gCCFixIsEditing && touch) {
+        if (!gCCFixActiveModulePan && !gCCFixActiveResizePan) {
+            ccfix_healCCAsterStuckFlags(YES);
+        }
         if (gesture.view && gesture.view.tag == kCCFixResizeButtonTag) {
             return YES;
         }
@@ -2523,8 +2391,11 @@ static UIView *hook_snapshotAfterUpdates(UIView *self, SEL _cmd, BOOL afterUpdat
 }
 
 static void hook_modulePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
-    if (gesture.state == UIGestureRecognizerStateBegan) {
+    UIGestureRecognizerState st = gesture.state;
+    if (st == UIGestureRecognizerStateBegan) {
+        gCCFixActiveModulePan = NO;
         ccfix_healCCAsterStuckFlags(YES);
+        gCCFixActiveModulePan = YES;
         UIViewController *overlay = gCCFixOverlay;
         NSUInteger beforeCount = overlay.view ? overlay.view.subviews.count : 0;
         gCCFixInModulePanBegan = YES;
@@ -2542,8 +2413,17 @@ static void hook_modulePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
         }
         return;
     }
+    if (st == UIGestureRecognizerStateChanged) {
+        gCCFixActiveModulePan = YES;
+    }
     if (orig_modulePanned) {
         orig_modulePanned(self, _cmd, gesture);
+    }
+    if (st == UIGestureRecognizerStateEnded ||
+        st == UIGestureRecognizerStateCancelled ||
+        st == UIGestureRecognizerStateFailed) {
+        gCCFixActiveModulePan = NO;
+        ccfix_healCCAsterStuckFlags(NO);
     }
 }
 
@@ -2654,34 +2534,13 @@ static void ccfix_tryInstallLateClassHooks(void) {
             gCCFixOverlayCloseHooked = YES;
         }
     }
-    if (!gCCFixCollectionCloseHooked) {
-        Class colCls = NSClassFromString(@"CCUIModuleCollectionViewController");
-        if (colCls && ccfix_swizzle(colCls, "contentModuleContainerViewController:willCloseExpandedModule:", (IMP)hook_collectionWillCloseExpanded, (IMP *)&orig_collectionWillCloseExpanded)) {
-            gCCFixCollectionCloseHooked = YES;
-        }
-    }
-    if (!gCCFixPresDismissHooked) {
-        Class presCls = NSClassFromString(@"CCUIContentModuleContainerPresentationController");
-        if (presCls && ccfix_swizzle(presCls, "dismissalTransitionWillBegin", (IMP)hook_presDismissWillBegin, (IMP *)&orig_presDismissWillBegin)) {
-            gCCFixPresDismissHooked = YES;
-        }
-    }
-    if (!gCCFixDetailPresDismissHooked) {
-        Class dpresCls = NSClassFromString(@"CCUIContentModuleDetailPresentationController");
-        if (dpresCls && ccfix_swizzle(dpresCls, "dismissalTransitionWillBegin", (IMP)hook_detailPresDismissWillBegin, (IMP *)&orig_detailPresDismissWillBegin)) {
-            gCCFixDetailPresDismissHooked = YES;
-        }
-    }
-    if (!gCCFixClickDismissHooked) {
-        Class clickCls = NSClassFromString(@"_UIClickPresentationAssistant");
-        if (clickCls && ccfix_swizzle(clickCls, "_animateDismissalIsInterruption:", (IMP)hook_clickDismiss, (IMP *)&orig_clickDismiss)) {
-            gCCFixClickDismissHooked = YES;
-        }
-    }
-    if (!gCCFixContentContainerHooked) {
-        Class ccvCls = NSClassFromString(@"CCUIContentModuleContentContainerView");
-        if (ccvCls && ccfix_swizzle(ccvCls, "layoutSubviews", (IMP)hook_contentContainerLayout, (IMP *)&orig_contentContainerLayout)) {
-            gCCFixContentContainerHooked = YES;
+    if (!gCCFixDismissBypassHooked) {
+        Class collCls = NSClassFromString(@"CCUIModuleCollectionViewController");
+        Class contPresCls = NSClassFromString(@"CCUIContentModuleContainerPresentationController");
+        if (collCls && contPresCls) {
+            ccfix_swizzle(collCls, "contentModuleContainerViewController:willCloseExpandedModule:", (IMP)hook_collectionWillCloseExpanded, (IMP *)&orig_collectionWillCloseExpanded);
+            ccfix_swizzle(contPresCls, "dismissalTransitionWillBegin", (IMP)hook_containerPresDismissWillBegin, (IMP *)&orig_containerPresDismissWillBegin);
+            gCCFixDismissBypassHooked = YES;
         }
     }
     if (!gCCFixFixedModulesHooked) {
