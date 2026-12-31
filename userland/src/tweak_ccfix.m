@@ -45,7 +45,9 @@ typedef struct CCUILayoutPoint {
 #define CCFIX_MAX_PAGES 16
 
 static NSInteger const kCCFixPowerButtonTag = 181002;
+static NSInteger const kCCFixEditBlockerTag = 181017;
 static NSInteger const kCCFixRemoveButtonTag = 181018;
+static NSInteger const kCCFixEditShieldTag = 181021;
 static NSInteger const kCCFixResizeButtonTag = 181022;
 static NSUInteger const kCCFixGridCols = CCFIX_GRID_COLS;
 static NSUInteger const kCCFixGridRows = CCFIX_GRID_ROWS;
@@ -64,11 +66,12 @@ static UIWindow *gCCFixPowerWindow = nil;
 static NSMutableSet<NSString *> *gCCFixHiddenFixed = nil;
 static NSMutableSet<NSString *> *gCCFixStockFixedIds = nil;
 static NSHashTable<UIGestureRecognizer *> *gCCFixDisabledEditGestures = nil;
+static NSHashTable<UIGestureRecognizer *> *gCCFixDisabledDismissGestures = nil;
 static BOOL gCCFixConnectivityModalExpanded = NO;
 static BOOL gCCFixNowPlayingModalExpanded = NO;
 static BOOL gCCFixIsEditing = NO;
-static BOOL gCCFixActiveModulePan = NO;
-static BOOL gCCFixActiveResizePan = NO;
+static __weak UIGestureRecognizer *gCCFixActiveModulePanGR = nil;
+static __weak UIGestureRecognizer *gCCFixActiveResizePanGR = nil;
 static BOOL gCCFixInModulePanBegan = NO;
 static BOOL gCCFixInFlexibleResize = NO;
 static BOOL gCCFixInstalled = NO;
@@ -104,6 +107,7 @@ static void (*orig_modulePanned)(id, SEL, UIGestureRecognizer *);
 static BOOL (*orig_pointHitsEditChrome)(id, SEL, CGPoint, UIViewController *, BOOL);
 static BOOL (*orig_hitBtnPointInside)(UIButton *, SEL, CGPoint, UIEvent *);
 static UIView *(*orig_shieldHitTest)(UIView *, SEL, CGPoint, UIEvent *);
+static void (*orig_shieldSetUIE)(UIView *, SEL, BOOL);
 static UIView *(*orig_snapshotAfterUpdates)(UIView *, SEL, BOOL);
 static CCUILayoutSize (*orig_resizeCandidate)(id, SEL, NSString *, CCUILayoutSize, CCUILayoutSize, CGPoint);
 static CGRect (*orig_liveResizeFrame)(id, SEL, NSString *, CCUILayoutSize, CCUILayoutSize, CGRect, CGPoint);
@@ -128,6 +132,8 @@ static UIView *(*orig_mruSliderHitTest)(UIView *, SEL, CGPoint, UIEvent *);
 static void (*orig_willOpenExpanded)(id, SEL, id, id);
 static void (*orig_didCloseExpanded)(id, SEL, id, id);
 static void (*orig_collectionWillCloseExpanded)(id, SEL, id, id);
+static void (*orig_containerPresWillBegin)(id, SEL);
+static void (*orig_detailPresWillBegin)(id, SEL);
 static void (*orig_containerPresDismissWillBegin)(id, SEL);
 static BOOL gCCFixDismissBypassHooked = NO;
 
@@ -157,6 +163,20 @@ static void ccfix_findCCAsterImage(void) {
     }
 }
 
+static BOOL ccfix_isEditingNow(void) {
+    ccfix_findCCAsterImage();
+    if (gCCFixCCAsterVerified) {
+        return (*(const uint8_t *)(gCCFixCCAsterBase + 0xa3262) != 0);
+    }
+    return gCCFixIsEditing;
+}
+
+static BOOL ccfix_isGestureLive(UIGestureRecognizer *gr) {
+    if (!gr || !gr.enabled || !gr.view || !gr.view.window) return NO;
+    UIGestureRecognizerState st = gr.state;
+    return (st == UIGestureRecognizerStateBegan || st == UIGestureRecognizerStateChanged);
+}
+
 static void ccfix_healCCAsterStuckFlags(BOOL clearExpanded) {
     ccfix_findCCAsterImage();
     if (!gCCFixCCAsterVerified) return;
@@ -169,21 +189,28 @@ static void ccfix_healCCAsterStuckFlags(BOOL clearExpanded) {
      *   0xa328a = isPageAnimating         (checked by modulePanned:)
      *   0xa328b = isExpandingOrDismissing (cleared on expand/dismiss completion)
      *   0xa32d9 = isPresentationPanning   (checked by modulePanned:)
+     *   0xa3320 / 0xa3321 / 0xa3608 / 0xa3609 / 0xa3640 = connectivity modal latches
      */
-    uint8_t *p260 = (uint8_t *)(gCCFixCCAsterBase + 0xa3260);
-    uint8_t *p263 = (uint8_t *)(gCCFixCCAsterBase + 0xa3263);
-    uint8_t *p288 = (uint8_t *)(gCCFixCCAsterBase + 0xa3288);
-    uint8_t *p289 = (uint8_t *)(gCCFixCCAsterBase + 0xa3289);
-    uint8_t *p28a = (uint8_t *)(gCCFixCCAsterBase + 0xa328a);
-    uint8_t *p28b = (uint8_t *)(gCCFixCCAsterBase + 0xa328b);
-    uint8_t *p2d9 = (uint8_t *)(gCCFixCCAsterBase + 0xa32d9);
-    if (!gCCFixActiveModulePan && *p260) *p260 = 0;
-    if (clearExpanded && *p263) *p263 = 0;
-    if (*p288) *p288 = 0;
-    if (!gCCFixActiveResizePan && *p289) *p289 = 0;
-    if (*p28a) *p28a = 0;
-    if (clearExpanded && *p28b) *p28b = 0;
-    if (*p2d9) *p2d9 = 0;
+    BOOL dragLive = ccfix_isGestureLive(gCCFixActiveModulePanGR);
+    BOOL resizeLive = ccfix_isGestureLive(gCCFixActiveResizePanGR);
+    if (!dragLive) gCCFixActiveModulePanGR = nil;
+    if (!resizeLive) gCCFixActiveResizePanGR = nil;
+
+    uint8_t *b = (uint8_t *)gCCFixCCAsterBase;
+    if (!dragLive && b[0xa3260]) b[0xa3260] = 0;
+    if (clearExpanded && b[0xa3263]) b[0xa3263] = 0;
+    if (b[0xa3288]) b[0xa3288] = 0;
+    if (!resizeLive && b[0xa3289]) b[0xa3289] = 0;
+    if (b[0xa328a]) b[0xa328a] = 0;
+    if (clearExpanded && b[0xa328b]) b[0xa328b] = 0;
+    if (b[0xa32d9]) b[0xa32d9] = 0;
+    if (clearExpanded) {
+        if (b[0xa3320]) b[0xa3320] = 0;
+        if (b[0xa3321]) b[0xa3321] = 0;
+        if (b[0xa3608]) b[0xa3608] = 0;
+        if (b[0xa3609]) b[0xa3609] = 0;
+        if (b[0xa3640]) b[0xa3640] = 0;
+    }
 }
 
 static NSString *ccfix_baseIdentifier(NSString *identifier);
@@ -1024,21 +1051,119 @@ static void ccfix_restoreDisabledEditGestures(void) {
 
 static void ccfix_setSlidersInteractive(UIView *root, BOOL enabled, NSUInteger depth) {
     if (!root || depth > 10) return;
-    if (root.tag == kCCFixRemoveButtonTag || root.tag == kCCFixResizeButtonTag) return;
-    NSString *cls = NSStringFromClass(root.class);
-    if ([cls containsString:@"CCAExpanded"] || [cls containsString:@"CCAEdit"]) return;
-    if ([cls containsString:@"Slider"] || [root isKindOfClass:[UISlider class]] || [root isKindOfClass:[UIControl class]]) {
-        root.userInteractionEnabled = enabled;
+    if (root.tag == kCCFixRemoveButtonTag || root.tag == kCCFixResizeButtonTag ||
+        root.tag == kCCFixEditBlockerTag) {
+        return;
     }
-    if (!enabled) {
-        for (UIGestureRecognizer *gr in root.gestureRecognizers) {
-            NSString *delCls = gr.delegate ? NSStringFromClass([gr.delegate class]) : @"";
-            if ([delCls containsString:@"CCAster"]) continue;
-            ccfix_disableGestureForEditing(gr);
+    NSString *cls = NSStringFromClass(root.class);
+    if ([cls containsString:@"CCAExpanded"] || [cls containsString:@"CCAEdit"] ||
+        [cls containsString:@"BackgroundView"]) {
+        return;
+    }
+    BOOL isSlider = ([cls containsString:@"Slider"] || [root isKindOfClass:[UISlider class]]);
+    if (isSlider) {
+        root.userInteractionEnabled = enabled;
+        if (!enabled) {
+            for (UIGestureRecognizer *gr in root.gestureRecognizers) {
+                NSString *delCls = gr.delegate ? NSStringFromClass([gr.delegate class]) : @"";
+                if ([delCls containsString:@"CCAster"]) continue;
+                ccfix_disableGestureForEditing(gr);
+            }
         }
     }
     for (UIView *sub in root.subviews) {
         ccfix_setSlidersInteractive(sub, enabled, depth + 1);
+    }
+}
+
+static void ccfix_setModuleEditBlockersHidden(UIView *root, BOOL hidden, NSUInteger depth) {
+    if (!root || depth > 5) return;
+    if (root.tag == kCCFixEditBlockerTag) {
+        root.hidden = hidden;
+        root.userInteractionEnabled = !hidden;
+        return;
+    }
+    for (UIView *sub in root.subviews) {
+        ccfix_setModuleEditBlockersHidden(sub, hidden, depth + 1);
+    }
+}
+
+static void ccfix_hideAllModuleEditBlockers(UIViewController *root) {
+    if (!root) return;
+    for (UIViewController *mod in ccfix_collectModules(root)) {
+        if (mod.isViewLoaded && mod.view) {
+            ccfix_setModuleEditBlockersHidden(mod.view, YES, 0);
+        }
+    }
+    if (root.presentedViewController && root.presentedViewController.isViewLoaded) {
+        ccfix_setModuleEditBlockersHidden(root.presentedViewController.view, YES, 0);
+    }
+}
+
+static void ccfix_syncEditShield(UIViewController *overlay, BOOL editing) {
+    if (!overlay || !overlay.isViewLoaded || !overlay.view) return;
+    UIView *shield = [overlay.view viewWithTag:kCCFixEditShieldTag];
+    if (!shield) return;
+    if (editing) {
+        /*
+         * CCAster sets shield.userInteractionEnabled = NO when edit presentation animates
+         * back to 0 (0x4c1a8), but setEditPresentation:YES (0x49d48..0x49da0) only sets
+         * hidden = NO and forgets to re-enable userInteractionEnabled! Without this, every
+         * subsequent Edit Mode session lets touches fall through to CCUIScrollView where
+         * CCUIDismissalGestureRecognizer hijacks tile drags and cancels them.
+         */
+        shield.frame = overlay.view.bounds;
+        shield.hidden = NO;
+        shield.alpha = 1.0;
+        shield.userInteractionEnabled = YES;
+    } else {
+        shield.hidden = YES;
+        shield.userInteractionEnabled = NO;
+    }
+}
+
+static void ccfix_collectAndDisableDismissalGRs(UIView *view, NSUInteger depth) {
+    if (!view || depth > 5) return;
+    for (UIGestureRecognizer *gr in view.gestureRecognizers) {
+        if (!gr.enabled) continue;
+        NSString *gcls = NSStringFromClass(gr.class);
+        if ([gcls containsString:@"DismissalGestureRecognizer"]) {
+            if (!gCCFixDisabledDismissGestures) {
+                gCCFixDisabledDismissGestures = [NSHashTable weakObjectsHashTable];
+            }
+            gr.enabled = NO;
+            [gCCFixDisabledDismissGestures addObject:gr];
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        ccfix_collectAndDisableDismissalGRs(sub, depth + 1);
+    }
+}
+
+static void ccfix_setDismissalGesturesEnabled(UIViewController *overlay, BOOL enabled) {
+    if (enabled) {
+        if (gCCFixDisabledDismissGestures) {
+            for (UIGestureRecognizer *gr in [gCCFixDisabledDismissGestures allObjects]) {
+                gr.enabled = YES;
+            }
+            [gCCFixDisabledDismissGestures removeAllObjects];
+        }
+        return;
+    }
+    if (!overlay || !overlay.isViewLoaded || !overlay.view) return;
+    ccfix_collectAndDisableDismissalGRs(overlay.view, 0);
+    UIView *anc = overlay.view.superview;
+    for (NSUInteger d = 0; anc && d < 4; d++, anc = anc.superview) {
+        for (UIGestureRecognizer *gr in anc.gestureRecognizers) {
+            if (!gr.enabled) continue;
+            if ([NSStringFromClass(gr.class) containsString:@"DismissalGestureRecognizer"]) {
+                if (!gCCFixDisabledDismissGestures) {
+                    gCCFixDisabledDismissGestures = [NSHashTable weakObjectsHashTable];
+                }
+                gr.enabled = NO;
+                [gCCFixDisabledDismissGestures addObject:gr];
+            }
+        }
     }
 }
 
@@ -1530,12 +1655,15 @@ static BOOL ccfix_isNowPlayingObj(id obj) {
     if (!obj) return NO;
     NSString *mid = ccfix_baseIdentifier(ccfix_moduleIdentifier(obj));
     if ([mid isEqualToString:kCCFixNowPlayingID]) return YES;
+    if ([mid isEqualToString:kCCFixAudioID] || [mid isEqualToString:kCCFixDisplayID]) return NO;
     NSString *cls = NSStringFromClass([obj class]);
-    if ([cls containsString:@"MRU"] || [cls containsString:@"NowPlaying"]) return YES;
+    if ([cls containsString:@"Volume"] || [cls containsString:@"Audio"]) return NO;
+    if ([cls containsString:@"NowPlaying"] || [cls isEqualToString:@"MediaControlsModule"]) return YES;
     if ([obj isKindOfClass:[UIViewController class]]) {
         for (UIViewController *ch in [(UIViewController *)obj childViewControllers]) {
             NSString *ccls = NSStringFromClass(ch.class);
-            if ([ccls containsString:@"MRU"] || [ccls containsString:@"NowPlaying"]) return YES;
+            if ([ccls containsString:@"Volume"] || [ccls containsString:@"Audio"]) return NO;
+            if ([ccls containsString:@"NowPlaying"] || [ccls isEqualToString:@"MediaControlsModule"]) return YES;
         }
     }
     return NO;
@@ -1558,6 +1686,11 @@ static BOOL ccfix_isConnectivityObj(id obj) {
 }
 
 static void hook_willOpenExpanded(id self, SEL _cmd, id collectionVC, id moduleObj) {
+    /* Guarantee no leftover CCAster edit-mode blocker (tag 181017) can cover the expanded module */
+    ccfix_hideAllModuleEditBlockers(gCCFixOverlay);
+    if ([moduleObj isKindOfClass:[UIViewController class]] && [(UIViewController *)moduleObj isViewLoaded]) {
+        ccfix_setModuleEditBlockersHidden([(UIViewController *)moduleObj view], YES, 0);
+    }
     if (ccfix_isNowPlayingObj(moduleObj)) {
         gCCFixNowPlayingModalExpanded = YES;
     } else if (ccfix_isConnectivityObj(moduleObj)) {
@@ -1625,6 +1758,36 @@ static void hook_collectionWillCloseExpanded(id self, SEL _cmd, id containerVC, 
     if (orig_collectionWillCloseExpanded) {
         orig_collectionWillCloseExpanded(self, _cmd, containerVC, moduleObj);
     }
+}
+
+static void ccfix_hideBlockersInPresentationController(id presCtrl) {
+    if (!presCtrl) return;
+    UIViewController *pvc = nil;
+    UIView *cv = nil;
+    @try { pvc = [presCtrl valueForKey:@"presentedViewController"]; } @catch (__unused NSException *e) {}
+    @try { cv = [presCtrl valueForKey:@"containerView"]; } @catch (__unused NSException *e) {}
+    if ([pvc isKindOfClass:[UIViewController class]] && pvc.isViewLoaded) {
+        ccfix_setModuleEditBlockersHidden(pvc.view, YES, 0);
+    }
+    if ([cv isKindOfClass:[UIView class]]) {
+        ccfix_setModuleEditBlockersHidden(cv, YES, 0);
+    }
+}
+
+static void hook_containerPresWillBegin(id self, SEL _cmd) {
+    ccfix_hideBlockersInPresentationController(self);
+    if (orig_containerPresWillBegin) {
+        orig_containerPresWillBegin(self, _cmd);
+    }
+    ccfix_hideBlockersInPresentationController(self);
+}
+
+static void hook_detailPresWillBegin(id self, SEL _cmd) {
+    ccfix_hideBlockersInPresentationController(self);
+    if (orig_detailPresWillBegin) {
+        orig_detailPresWillBegin(self, _cmd);
+    }
+    ccfix_hideBlockersInPresentationController(self);
 }
 
 static void hook_containerPresDismissWillBegin(id self, SEL _cmd) {
@@ -2154,32 +2317,32 @@ static BOOL hook_applyGridResize(id self, SEL _cmd, NSString *identifier,
 /* ---- Direct slider touch interception during Edit Mode ---- */
 
 static UIView *hook_baseSliderHitTest(UIView *self, SEL _cmd, CGPoint pt, UIEvent *event) {
-    if (gCCFixIsEditing) return nil;
+    if (ccfix_isEditingNow()) return nil;
     return orig_baseSliderHitTest ? orig_baseSliderHitTest(self, _cmd, pt, event) : nil;
 }
 
 static BOOL hook_baseSliderPointInside(UIView *self, SEL _cmd, CGPoint pt, UIEvent *event) {
-    if (gCCFixIsEditing) return NO;
+    if (ccfix_isEditingNow()) return NO;
     return orig_baseSliderPointInside ? orig_baseSliderPointInside(self, _cmd, pt, event) : NO;
 }
 
 static BOOL hook_baseSliderBeginTrack(UIControl *self, SEL _cmd, UITouch *touch, UIEvent *event) {
-    if (gCCFixIsEditing) return NO;
+    if (ccfix_isEditingNow()) return NO;
     return orig_baseSliderBeginTrack ? orig_baseSliderBeginTrack(self, _cmd, touch, event) : NO;
 }
 
 static BOOL hook_baseSliderContTrack(UIControl *self, SEL _cmd, UITouch *touch, UIEvent *event) {
-    if (gCCFixIsEditing) return NO;
+    if (ccfix_isEditingNow()) return NO;
     return orig_baseSliderContTrack ? orig_baseSliderContTrack(self, _cmd, touch, event) : NO;
 }
 
 static UIView *hook_contSliderHitTest(UIView *self, SEL _cmd, CGPoint pt, UIEvent *event) {
-    if (gCCFixIsEditing) return nil;
+    if (ccfix_isEditingNow()) return nil;
     return orig_contSliderHitTest ? orig_contSliderHitTest(self, _cmd, pt, event) : nil;
 }
 
 static UIView *hook_mruSliderHitTest(UIView *self, SEL _cmd, CGPoint pt, UIEvent *event) {
-    if (gCCFixIsEditing) return nil;
+    if (ccfix_isEditingNow()) return nil;
     return orig_mruSliderHitTest ? orig_mruSliderHitTest(self, _cmd, pt, event) : nil;
 }
 
@@ -2247,35 +2410,74 @@ static void hook_pagePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
 
 static void hook_setEditPresentation(id self, SEL _cmd, BOOL editing, UIViewController *overlay, BOOL animated) {
     gCCFixIsEditing = editing;
-    gCCFixActiveModulePan = NO;
-    gCCFixActiveResizePan = NO;
+    gCCFixActiveModulePanGR = nil;
+    gCCFixActiveResizePanGR = nil;
     ccfix_healCCAsterStuckFlags(YES);
     if (orig_setEditPresentation) {
         orig_setEditPresentation(self, _cmd, editing, overlay, animated);
     }
-    ccfix_syncAllSlidersForEditing(overlay ?: gCCFixOverlay, editing);
+    BOOL actualEditing = ccfix_isEditingNow();
+    gCCFixIsEditing = actualEditing;
+    UIViewController *ov = overlay ?: gCCFixOverlay;
+    ccfix_syncEditShield(ov, actualEditing);
+    ccfix_setDismissalGesturesEnabled(ov, !actualEditing);
+    ccfix_syncAllSlidersForEditing(ov, actualEditing);
+    if (!actualEditing) {
+        ccfix_hideAllModuleEditBlockers(ov);
+    } else {
+        __weak UIViewController *weakOv = ov;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ccfix_isEditingNow()) {
+                ccfix_syncEditShield(weakOv, YES);
+                ccfix_setDismissalGesturesEnabled(weakOv, NO);
+            }
+        });
+    }
 }
 
 static void hook_setEditing(id self, SEL _cmd, BOOL editing) {
     gCCFixIsEditing = editing;
-    gCCFixActiveModulePan = NO;
-    gCCFixActiveResizePan = NO;
+    gCCFixActiveModulePanGR = nil;
+    gCCFixActiveResizePanGR = nil;
     ccfix_healCCAsterStuckFlags(YES);
     if (orig_setEditing) {
         orig_setEditing(self, _cmd, editing);
     }
-    ccfix_syncAllSlidersForEditing(gCCFixOverlay, editing);
+    BOOL actualEditing = ccfix_isEditingNow();
+    gCCFixIsEditing = actualEditing;
+    UIViewController *ov = gCCFixOverlay;
+    ccfix_syncEditShield(ov, actualEditing);
+    ccfix_setDismissalGesturesEnabled(ov, !actualEditing);
+    ccfix_syncAllSlidersForEditing(ov, actualEditing);
+    if (!actualEditing) {
+        ccfix_hideAllModuleEditBlockers(ov);
+    } else {
+        __weak UIViewController *weakOv = ov;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ccfix_isEditingNow()) {
+                ccfix_syncEditShield(weakOv, YES);
+                ccfix_setDismissalGesturesEnabled(weakOv, NO);
+            }
+        });
+    }
 }
 
 static void hook_dismissEditing(id self, SEL _cmd) {
     gCCFixIsEditing = NO;
-    gCCFixActiveModulePan = NO;
-    gCCFixActiveResizePan = NO;
+    gCCFixActiveModulePanGR = nil;
+    gCCFixActiveResizePanGR = nil;
     ccfix_healCCAsterStuckFlags(YES);
     if (orig_dismissEditing) {
         orig_dismissEditing(self, _cmd);
     }
-    ccfix_syncAllSlidersForEditing(gCCFixOverlay, NO);
+    gCCFixIsEditing = ccfix_isEditingNow();
+    UIViewController *ov = gCCFixOverlay;
+    ccfix_syncEditShield(ov, gCCFixIsEditing);
+    ccfix_setDismissalGesturesEnabled(ov, !gCCFixIsEditing);
+    ccfix_syncAllSlidersForEditing(ov, gCCFixIsEditing);
+    if (!gCCFixIsEditing) {
+        ccfix_hideAllModuleEditBlockers(ov);
+    }
 }
 
 static void hook_ccDidChangeState(id self, SEL _cmd, id ccVC, NSUInteger state) {
@@ -2288,18 +2490,24 @@ static void hook_ccDidChangeState(id self, SEL _cmd, id ccVC, NSUInteger state) 
     if (state == 0) {
         /* Control Center fully dismissed: guarantee zero stuck edit/expand/gesture flags */
         gCCFixIsEditing = NO;
-        gCCFixActiveModulePan = NO;
-        gCCFixActiveResizePan = NO;
+        gCCFixActiveModulePanGR = nil;
+        gCCFixActiveResizePanGR = nil;
         gCCFixInFlexibleResize = NO;
         gCCFixConnectivityModalExpanded = NO;
         gCCFixNowPlayingModalExpanded = NO;
         ccfix_healCCAsterStuckFlags(YES);
+        if (gCCFixCCAsterVerified) {
+            *(uint8_t *)(gCCFixCCAsterBase + 0xa3350) = 0;
+        }
         if (gCCFixPowerOverlay || gCCFixPowerWindow) {
             [gCCFixPowerOverlay removeFromSuperview];
             gCCFixPowerOverlay = nil;
             gCCFixPowerWindow.hidden = YES;
             gCCFixPowerWindow = nil;
         }
+        ccfix_syncEditShield(gCCFixOverlay, NO);
+        ccfix_setDismissalGesturesEnabled(gCCFixOverlay, YES);
+        ccfix_hideAllModuleEditBlockers(gCCFixOverlay);
         ccfix_syncAllSlidersForEditing(gCCFixOverlay, NO);
     }
 }
@@ -2312,30 +2520,34 @@ static void hook_applyEditingToModule(id self, SEL _cmd, UIViewController *modul
     if (orig_applyEditingToModule) {
         orig_applyEditingToModule(self, _cmd, moduleVC, editing);
     }
-    if (editing && moduleVC.isViewLoaded && moduleVC.view) {
-        UIView *host = moduleVC.view.superview;
-        if (host) {
-            for (UIView *sub in host.subviews) {
-                if ((sub.tag == kCCFixRemoveButtonTag || sub.tag == kCCFixResizeButtonTag) && !sub.hidden) {
-                    sub.userInteractionEnabled = YES;
+    BOOL effectiveEditing = editing && ccfix_isEditingNow();
+    if (moduleVC.isViewLoaded && moduleVC.view) {
+        ccfix_setModuleEditBlockersHidden(moduleVC.view, !effectiveEditing, 0);
+        if (effectiveEditing) {
+            UIView *host = moduleVC.view.superview;
+            if (host) {
+                for (UIView *sub in host.subviews) {
+                    if ((sub.tag == kCCFixRemoveButtonTag || sub.tag == kCCFixResizeButtonTag) && !sub.hidden) {
+                        sub.userInteractionEnabled = YES;
+                    }
                 }
             }
         }
     }
     NSString *base = ccfix_baseIdentifier(fullId);
     if ([base isEqualToString:kCCFixDisplayID] || [base isEqualToString:kCCFixAudioID]) {
-        ccfix_setSlidersInteractive(moduleVC.view, !editing, 0);
+        ccfix_setSlidersInteractive(moduleVC.view, !effectiveEditing, 0);
     }
 }
 
 static void hook_resizePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
     UIGestureRecognizerState st = gesture.state;
     if (st == UIGestureRecognizerStateBegan) {
-        gCCFixActiveResizePan = NO;
+        gCCFixActiveResizePanGR = nil;
         ccfix_healCCAsterStuckFlags(YES);
-        gCCFixActiveResizePan = YES;
+        gCCFixActiveResizePanGR = gesture;
     } else if (st == UIGestureRecognizerStateChanged) {
-        gCCFixActiveResizePan = YES;
+        gCCFixActiveResizePanGR = gesture;
     }
     if (orig_resizePanned) {
         orig_resizePanned(self, _cmd, gesture);
@@ -2343,7 +2555,7 @@ static void hook_resizePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
     if (st == UIGestureRecognizerStateEnded ||
         st == UIGestureRecognizerStateCancelled ||
         st == UIGestureRecognizerStateFailed) {
-        gCCFixActiveResizePan = NO;
+        if (gCCFixActiveResizePanGR == gesture) gCCFixActiveResizePanGR = nil;
         ccfix_healCCAsterStuckFlags(NO);
     }
 }
@@ -2352,10 +2564,14 @@ static BOOL hook_shouldReceiveTouch(id self, SEL _cmd, UIGestureRecognizer *gest
     if (gCCFixPowerOverlay && !gCCFixPowerOverlay.hidden && gCCFixPowerOverlay.alpha > 0.01) {
         return NO;
     }
-    if (gCCFixIsEditing && touch) {
-        if (!gCCFixActiveModulePan && !gCCFixActiveResizePan) {
+    BOOL editingNow = ccfix_isEditingNow();
+    gCCFixIsEditing = editingNow;
+    if (editingNow && touch) {
+        if (!ccfix_isGestureLive(gCCFixActiveModulePanGR) &&
+            !ccfix_isGestureLive(gCCFixActiveResizePanGR)) {
             ccfix_healCCAsterStuckFlags(YES);
         }
+        ccfix_syncEditShield(gCCFixOverlay, YES);
         if (gesture.view && gesture.view.tag == kCCFixResizeButtonTag) {
             return YES;
         }
@@ -2393,9 +2609,9 @@ static UIView *hook_snapshotAfterUpdates(UIView *self, SEL _cmd, BOOL afterUpdat
 static void hook_modulePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
     UIGestureRecognizerState st = gesture.state;
     if (st == UIGestureRecognizerStateBegan) {
-        gCCFixActiveModulePan = NO;
+        gCCFixActiveModulePanGR = nil;
         ccfix_healCCAsterStuckFlags(YES);
-        gCCFixActiveModulePan = YES;
+        gCCFixActiveModulePanGR = gesture;
         UIViewController *overlay = gCCFixOverlay;
         NSUInteger beforeCount = overlay.view ? overlay.view.subviews.count : 0;
         gCCFixInModulePanBegan = YES;
@@ -2414,7 +2630,7 @@ static void hook_modulePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
         return;
     }
     if (st == UIGestureRecognizerStateChanged) {
-        gCCFixActiveModulePan = YES;
+        gCCFixActiveModulePanGR = gesture;
     }
     if (orig_modulePanned) {
         orig_modulePanned(self, _cmd, gesture);
@@ -2422,7 +2638,7 @@ static void hook_modulePanned(id self, SEL _cmd, UIGestureRecognizer *gesture) {
     if (st == UIGestureRecognizerStateEnded ||
         st == UIGestureRecognizerStateCancelled ||
         st == UIGestureRecognizerStateFailed) {
-        gCCFixActiveModulePan = NO;
+        if (gCCFixActiveModulePanGR == gesture) gCCFixActiveModulePanGR = nil;
         ccfix_healCCAsterStuckFlags(NO);
     }
 }
@@ -2457,6 +2673,15 @@ static UIView *hook_shieldHitTest(UIView *self, SEL _cmd, CGPoint point, UIEvent
         }
     }
     return orig_shieldHitTest ? orig_shieldHitTest(self, _cmd, point, event) : nil;
+}
+
+static void hook_shieldSetUIE(UIView *self, SEL _cmd, BOOL enabled) {
+    if (!enabled && ccfix_isEditingNow()) {
+        enabled = YES;
+    }
+    if (orig_shieldSetUIE) {
+        orig_shieldSetUIE(self, _cmd, enabled);
+    }
 }
 
 /* ---- Hook installation ---- */
@@ -2537,9 +2762,14 @@ static void ccfix_tryInstallLateClassHooks(void) {
     if (!gCCFixDismissBypassHooked) {
         Class collCls = NSClassFromString(@"CCUIModuleCollectionViewController");
         Class contPresCls = NSClassFromString(@"CCUIContentModuleContainerPresentationController");
+        Class detPresCls = NSClassFromString(@"CCUIContentModuleDetailPresentationController");
         if (collCls && contPresCls) {
             ccfix_swizzle(collCls, "contentModuleContainerViewController:willCloseExpandedModule:", (IMP)hook_collectionWillCloseExpanded, (IMP *)&orig_collectionWillCloseExpanded);
+            ccfix_swizzle(contPresCls, "presentationTransitionWillBegin", (IMP)hook_containerPresWillBegin, (IMP *)&orig_containerPresWillBegin);
             ccfix_swizzle(contPresCls, "dismissalTransitionWillBegin", (IMP)hook_containerPresDismissWillBegin, (IMP *)&orig_containerPresDismissWillBegin);
+            if (detPresCls) {
+                ccfix_swizzle(detPresCls, "presentationTransitionWillBegin", (IMP)hook_detailPresWillBegin, (IMP *)&orig_detailPresWillBegin);
+            }
             gCCFixDismissBypassHooked = YES;
         }
     }
@@ -2596,6 +2826,7 @@ static void ccfix_tryInstall(void) {
     Class shieldCls = NSClassFromString(@"CCAEditTouchShield");
     if (shieldCls) {
         ccfix_swizzle(shieldCls, "hitTest:withEvent:", (IMP)hook_shieldHitTest, (IMP *)&orig_shieldHitTest);
+        ccfix_swizzle(shieldCls, "setUserInteractionEnabled:", (IMP)hook_shieldSetUIE, (IMP *)&orig_shieldSetUIE);
     }
     ccfix_swizzle([UIView class], "snapshotViewAfterScreenUpdates:", (IMP)hook_snapshotAfterUpdates, (IMP *)&orig_snapshotAfterUpdates);
 
