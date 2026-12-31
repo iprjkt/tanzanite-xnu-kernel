@@ -20,14 +20,23 @@ features = ["keys-mt6358", "battery-mt6358", "touch-ft3519t", "gpu-mali-g57", "u
 
 [loader]
 kernel_load = 0x40000000            # /proc/iomem "40000000-41d3ffff : Kernel code" (boot header v4)
-chain_stub = 0x4a000000             # free System RAM (48402000-6fffffff), clear of kernel & ramoops
-xnu_base = 0x140000000              # 4.0 GiB contiguous Rank-1 DRAM (0x140000000-0x23fffefff, zero HW reservations)
-xnu_size = 0xff000000               # 4080 MiB (16 MiB safety margin below mblock-2-dramc-rk1 @ 0x23ffff000)
+chain_stub = 0x4a000000             # free System RAM (48402000-506fffff), clear of kernel & ramoops
+xnu_base = 0x52000000               # 8 GiB span across Rank 0 + Rank 1 (0x52000000-0x23f000000), 480 MiB clean head before TEE
+xnu_size = 0x1ed000000              # 7888 MiB span minus 510 MiB reserved_ram = 7378 MiB (~7.21 GiB) usable RAM (16 MiB below rk1 tail)
+reserved_ram = [
+    0x070000000, 0x10200000,        # 258 MiB: TEE, CONNSYS EMI (0x7c000000), secmem, GenieZone, MCUPM, panic_log (0x80100000)
+    0x08c000000, 0x03600000,        #  54 MiB: ap_md_c_smem, ap_md_nc_smem, scp_share
+    0x09fc00000, 0x00400000,        #   4 MiB: sspm_ap-shared, SSPM-reserved
+    0x0bf000000, 0x01000000,        #  16 MiB: CONNSYS wifi_dma (0xbf000000), ccci_tag_mem, SCP-reserved, atf-log
+    0x0dc000000, 0x08000000,        # 128 MiB: Modem md_mem_usage (4 EMI-MPU regions)
+    0x0fd000000, 0x03000000,        #  48 MiB: dfdmcu_dump + active Display Framebuffer (0xfe0d0000-0xfffff000)
+    0x13fe00000, 0x00200000,        #   2 MiB: mblock-1-dramc-rk0 (0x13ffff000-0x140000000)
+]
 marker = 0x4815f000                 # ramoops:ftrace zone (verified in fbdiag to survive reset, unlike general DRAM)
-panic_log = 0x80100000              # free System RAM (80000000-8bffffff)
+panic_log = 0x80100000              # inside reserved_ram hole #0 (0x70000000-0x80200000)
 panic_log_size = 0x80000
-scratch = 0x52000000                # free System RAM (clear of reserved 50700000-50efffff & initrd 66f00000+)
-test_buffer = 0xa0000000            # free System RAM (9fff0000-beffffff)
+scratch = 0x4b000000                # free System RAM (48402000-506fffff, clear of chain_stub & aee_lk @ 50700000)
+test_buffer = 0x4c000000            # free System RAM (48402000-506fffff, clear of scratch & aee_lk)
 core_order = [0, 7, 6, 1, 2, 3, 4, 5] # boot core 0, then 2x Cortex-A76 (7,6), then Cortex-A55 (1..5)
 system_partition = "xnusys"
 

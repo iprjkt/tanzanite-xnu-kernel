@@ -1,5 +1,5 @@
 diff --git a/devices/_template/board.toml b/devices/_template/board.toml
-index ed2134b..d622c81 100644
+index ed2134b..0a9fdd5 100644
 --- a/devices/_template/board.toml
 +++ b/devices/_template/board.toml
 @@ -14,6 +14,7 @@ soc = "mt0000"                      # soc/mt0000.toml: where the blocks of the c
@@ -10,6 +10,14 @@ index ed2134b..d622c81 100644
  # and these, each a driver of one part wired the way one phone has it -- list one only if your phone
  # has that part on the same pins and bus (docs/drivers.md):
  #   touch-td4160, connsys-mt6631, camera-s5kjn1
+@@ -25,6 +26,7 @@ features = []
+ # chain_stub = 0x4a000000           # a page of free DRAM for the instructions that move Android's kernel into place
+ # xnu_base = 0xc0000000             # one range of DRAM nothing else uses (reserved-memory, /proc/iomem) ...
+ # xnu_size = 0xfe000000             # ... and its size
++# reserved_ram = []                 # optional 2 MiB-aligned [base, size, ...] holes carved out inside xnu_base+xnu_size
+ # marker = 0x80000000               # a page that survives a warm reset (fbdiag's phase 2 says whether DRAM is kept)
+ # panic_log = 0x80100000            # the kernel's panic log, outside the kernel's range, kept as well
+ # panic_log_size = 0x80000
 diff --git a/devices/_template/soc.toml b/devices/_template/soc.toml
 index 30853be..7121b12 100644
 --- a/devices/_template/soc.toml
@@ -5254,7 +5262,7 @@ index e8391c6..d81402f 100644
  	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
  		for (;;) {
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
-index e204e97..b897b29 100644
+index e204e97..b69e579 100644
 --- a/kernel/patches/0001-build.patch
 +++ b/kernel/patches/0001-build.patch
 @@ -61,7 +61,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
@@ -5299,11 +5307,11 @@ index e204e97..b897b29 100644
   
   bsd/libkern/crc32.c			standard
 -@@ -155,6 +184,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
-+@@ -155,6 +186,17 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +191,17 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
   bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
   bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
   bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
-@@ -109,6 +116,9 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+@@ -109,10 +116,13 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  +bsd/miscfs/apfs/apfs_vfsops.c		optional apfs
  +bsd/miscfs/apfs/apfs_vnops.c		optional apfs
  +bsd/miscfs/ramfs/ramfs.c			optional ramfs
@@ -5313,6 +5321,20 @@ index e204e97..b897b29 100644
   
   bsd/miscfs/routefs/routefs_ops.c	optional routefs
   
+-@@ -361,6 +398,7 @@ bsd/security/audit/audit_syscalls.c		standard
++@@ -361,6 +408,7 @@ bsd/security/audit/audit_syscalls.c		standard
+  bsd/security/audit/audit_worker.c		optional config_audit
+  
+  bsd/pthread/pthread_shims.c		standard
+@@ -120,7 +130,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  bsd/pthread/pthread_priority.c		standard
+  bsd/pthread/pthread_workqueue.c		standard
+  
+-@@ -383,6 +421,7 @@ bsd/kern/kern_debug.c			standard
++@@ -383,6 +431,7 @@ bsd/kern/kern_debug.c			standard
+  bsd/kern/kern_symfile.c			standard
+  bsd/kern/kern_descrip.c			standard
+  bsd/kern/kern_guarded.c			standard
 @@ -131,12 +141,13 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  diff --git a/config/MASTER b/config/MASTER
  --- a/config/MASTER
@@ -5337,6 +5359,264 @@ index e204e97..b897b29 100644
   #  FILESYS_RELEASE= [ FILESYS_BASE ]
   #  FILESYS_DEV =    [ FILESYS_BASE config_union_mounts fdesc ]
   #  FILESYS_DEBUG =  [ FILESYS_BASE config_union_mounts fdesc ]
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index d5a51ba..188fffe 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -234,6 +234,18 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+  #include <san/kasan.h>
+  #include <sys/cdefs.h>
+  
++@@ -2576,9 +2578,9 @@ static bool need_ram_ranges_init = true;
++  * @param ppn page number to check
++  */
++ bool
++-pmap_is_bad_ram(__unused ppnum_t ppn)
+++pmap_is_bad_ram(ppnum_t ppn)
++ {
++-	return false;
+++	return hakios_pa_reserved(ptoa(ppn));
++ }
++ 
++ /**
+ @@ -4676,8 +4678,8 @@ pmap_page_protect_options_with_flush_range(
+  			}
+  #endif
+@@ -278,7 +290,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+ --- a/osfmk/arm/pmap/pmap.h
+ +++ b/osfmk/arm/pmap/pmap.h
+-@@ -112,7 +112,13 @@
++@@ -112,9 +112,38 @@
+   */
+  #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+  #else /* defined(ARM_LARGE_MEMORY) */
+@@ -286,14 +298,39 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+ +/*
+ + * With 4K pages every GB of DRAM costs one L2 page in each of the two
+ + * bootstrap mappings (start.s maps all of memSize). Apple sized this for a
+-+ * 2 GB device (8 pages); 20 pages cover 8 GB, enough for a boot image of
+-+ * several GB next to the kernel.
+++ * 2 GB device (8 pages); 32 pages cover up to 14 GB with comfortable margin
+++ * for full 8 GB Rank 0 + Rank 1 spans across non-1 GB-aligned bases.
+ + */
+-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 32)
+  #endif /* defined(ARM_LARGE_MEMORY) */
+  
+++#define HAKIOS_MAX_RAM_HOLES 16
+++
+++struct hakios_ram_hole {
+++	uint64_t start;
+++	uint64_t end;
+++};
+++
+++extern struct hakios_ram_hole hakios_ram_holes[HAKIOS_MAX_RAM_HOLES];
+++extern unsigned int hakios_ram_hole_count;
+++
+++static inline bool
+++hakios_pa_reserved(uint64_t pa)
+++{
+++	unsigned int count = hakios_ram_hole_count;
+++
+++	for (unsigned int i = 0; i < count; i++) {
+++		if (pa >= hakios_ram_holes[i].start && pa < hakios_ram_holes[i].end) {
+++			return true;
+++		}
+++	}
+++	return false;
+++}
+++
+  typedef uint64_t tt_entry_t; /* translation table entry type */
+-@@ -442,7 +448,7 @@ struct pmap {
++ typedef uint64_t pt_entry_t; /* page table entry type */
++ #else /* defined(__arm64__) */
++@@ -442,7 +471,7 @@ struct pmap {
+  #if HAS_APPLE_PAC
+  	bool disable_jop;
+  #else
+@@ -302,6 +339,120 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+  #endif /* HAS_APPLE_PAC */
+  
+  	bool reserved11;
++diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
++--- a/osfmk/arm/pmap/pmap_data.h
+++++ b/osfmk/arm/pmap/pmap_data.h
++@@ -74,7 +74,7 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
++ static inline bool
++ pa_valid(pmap_paddr_t pa)
++ {
++-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
+++	return (pa >= vm_first_phys) && (pa < vm_last_phys) && !hakios_pa_reserved(pa);
++ }
++ 
++ /**
++diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
++--- a/osfmk/arm64/arm_vm_init.c
+++++ b/osfmk/arm64/arm_vm_init.c
++@@ -125,9 +125,61 @@ SECURITY_READ_ONLY_LATE(vm_offset_t) vm_kernelcache_top;
++ SECURITY_READ_ONLY_LATE(unsigned long) gVirtBase;
++ SECURITY_READ_ONLY_LATE(unsigned long) gPhysBase;
++ SECURITY_READ_ONLY_LATE(unsigned long) gPhysSize;
+++SECURITY_READ_ONLY_LATE(struct hakios_ram_hole) hakios_ram_holes[HAKIOS_MAX_RAM_HOLES];
+++SECURITY_READ_ONLY_LATE(unsigned int) hakios_ram_hole_count = 0;
+++SECURITY_READ_ONLY_LATE(static uint64_t) hakios_ram_hole_bytes = 0;
++ SECURITY_READ_ONLY_LATE(unsigned long) gT0Sz = T0SZ_BOOT;
++ SECURITY_READ_ONLY_LATE(unsigned long) gT1Sz = T1SZ_BOOT;
++ 
+++static void
+++hakios_init_ram_holes(void)
+++{
+++	DTEntry chosen = NULL;
+++	const void *prop = NULL;
+++	unsigned int prop_size = 0;
+++
+++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess || chosen == NULL) {
+++		return;
+++	}
+++	if (SecureDTGetProperty(chosen, "hakios-reserved-ram", &prop, &prop_size) != kSuccess ||
+++	    prop == NULL || prop_size < sizeof(uint64_t) * 2) {
+++		return;
+++	}
+++
+++	const uint64_t *pairs = (const uint64_t *)prop;
+++	unsigned int npairs = prop_size / (sizeof(uint64_t) * 2);
+++	uint64_t span_start = gPhysBase;
+++	uint64_t span_end = gPhysBase + gPhysSize;
+++
+++	for (unsigned int i = 0; i < npairs && hakios_ram_hole_count < HAKIOS_MAX_RAM_HOLES; i++) {
+++		uint64_t base = pairs[i * 2];
+++		uint64_t size = pairs[i * 2 + 1];
+++		uint64_t end = base + size;
+++
+++		if (size == 0 || end < base) {
+++			continue;
+++		}
+++		if (end <= span_start || base >= span_end) {
+++			continue;
+++		}
+++		if (base < span_start) {
+++			base = span_start;
+++		}
+++		if (end > span_end) {
+++			end = span_end;
+++		}
+++		base = base & ~((uint64_t)PAGE_MASK);
+++		end = (end + PAGE_MASK) & ~((uint64_t)PAGE_MASK);
+++		if (end <= base) {
+++			continue;
+++		}
+++		hakios_ram_holes[hakios_ram_hole_count].start = base;
+++		hakios_ram_holes[hakios_ram_hole_count].end = end;
+++		hakios_ram_hole_count++;
+++		hakios_ram_hole_bytes += (end - base);
+++	}
+++}
+++
++ /* 23543331 - step 1 of kext / kernel __TEXT and __DATA colocation is to move
++  * all kexts before the kernel.  This is only for arm64 devices and looks
++  * something like the following:
++@@ -1033,7 +1085,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
++ 		vm_offset_t rounded_end = round_page(_end);
++ 		/* Apply the desired protections to the specified page range */
++ 		for (i = 0; i <= (ARM_TT_L3_INDEX_MASK >> ARM_TT_L3_SHIFT); i++) {
++-			if ((start <= va) && (va < rounded_end)) {
+++			if ((start <= va) && (va < rounded_end) && !hakios_pa_reserved(pa)) {
++ 				ptmp = pa | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE;
++ 				ptmp = ptmp | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT);
++ 				ptmp = ptmp | ARM_PTE_AP(pte_prot_APX);
++@@ -1116,7 +1168,7 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
++ 
++ 			tte2 = arm_kva_to_tte(align_start);
++ 
++-			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
+++			if ((pa >= gPhysBase) && (pa < real_avail_end) && !hakios_pa_reserved(pa)) {
++ 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
++ 				    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
++ 				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
++@@ -1845,6 +1897,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
++ 	 * in units of the hardware page size and should not need similar treatment.
++ 	 */
++ 	gPhysSize = mem_size = ((gPhysBase + args->memSize) & ~PAGE_MASK) - gPhysBase;
+++	hakios_init_ram_holes();
++ 
++ 	mem_actual = args->memSizeActual ? args->memSizeActual : mem_size;
++ 
++@@ -2200,8 +2253,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
++ 		flush_mmu_tlb();
++ 	}
++ 
++-	sane_size = mem_size - (avail_start - gPhysBase);
++-	max_mem = mem_size;
+++	sane_size = (mem_size - hakios_ram_hole_bytes) - (avail_start - gPhysBase);
+++	max_mem = mem_size - hakios_ram_hole_bytes;
++ 	vm_kernel_slid_base = segLOWESTTEXT;
++ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
++ 	vm_kernel_stext = segTEXTB;
+ diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+ --- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+ +++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+diff --git a/kernel/patches/0005-vm.patch b/kernel/patches/0005-vm.patch
+index 4a751da..4128f22 100644
+--- a/kernel/patches/0005-vm.patch
++++ b/kernel/patches/0005-vm.patch
+@@ -22,3 +22,56 @@ diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+  				SHARED_REGION_TRACE_ERROR(
+  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
+  					"not on process' root volume nor preboot volume\n",
++diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
++--- a/osfmk/vm/vm_resident.c
+++++ b/osfmk/vm/vm_resident.c
++@@ -1321,6 +1321,11 @@ pmap_steal_memory_internal(
++ 		if (!pmap_next_page_hi(&phys_page, might_free)) {
++ 			panic("pmap_steal_memory() size: 0x%llx", (uint64_t)size);
++ 		}
+++#if defined(__arm64__)
+++		if (pmap_is_bad_ram(phys_page)) {
+++			panic("pmap_steal_memory() hit reserved RAM hole ppn=0x%x", phys_page);
+++		}
+++#endif
++ 
++ #if defined(__x86_64__)
++ 		pmap_pre_expand(kernel_pmap, map_addr);
++@@ -1535,6 +1540,7 @@ pmap_startup(
++ 
++ 	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
++ 	vm_pages_count = 0;
+++	unsigned int bad_pages_count = 0;
++ 	for (i = 0; i < npages; i++) {
++ 		/* Did we run out of pages? */
++ 		if (!pmap_next_page(&phys_page)) {
++@@ -1566,6 +1572,20 @@ pmap_startup(
++ 		}
++ #endif
++ 		++vm_pages_count;
+++#if defined(__arm64__)
+++		if (pmap_is_bad_ram(phys_page)) {
+++			vm_page_t m = &vm_pages[i];
+++			uintptr_t *p = (uintptr_t *)(void *)m;
+++			for (uint_t k = sizeof(*m) / sizeof(uintptr_t); k != 0; --k) {
+++				*p++ = 0;
+++			}
+++			m->vmp_offset = (vm_object_offset_t)-1;
+++			m->vmp_busy = TRUE;
+++			m->vmp_error = TRUE;
+++			++bad_pages_count;
+++			continue;
+++		}
+++#endif /* defined(__arm64__) */
++ 		vm_page_init(&vm_pages[i], phys_page, FALSE);
++ 		if (fill) {
++ 			fillPage(phys_page, fillval);
++@@ -1574,7 +1594,7 @@ pmap_startup(
++ 			vm_page_release_startup(&vm_pages[i]);
++ 		}
++ 	}
++-	vm_page_pages = vm_pages_count; /* used to report to user space */
+++	vm_page_pages = vm_pages_count - bad_pages_count; /* used to report to user space */
++ 
++ 	if (!vm_himemory_mode) {
++ 		do {
 diff --git a/kernel/patches/0007-vfs.patch b/kernel/patches/0007-vfs.patch
 index 7c600b6..8e39013 100644
 --- a/kernel/patches/0007-vfs.patch
@@ -5447,6 +5727,21 @@ index 7c600b6..8e39013 100644
  +#if APFS
  +	&apfs_vnodeop_opv_desc,
  +#endif /* APFS */
+diff --git a/kernel/patches/series b/kernel/patches/series
+index 2e356c6..f747906 100644
+--- a/kernel/patches/series
++++ b/kernel/patches/series
+@@ -24,8 +24,8 @@
+ # Mach: scheduling, per-CPU data, panics and what is logged about them.
+ 0004-mach.patch                 osfmk/kern/ bsd/kern/sys_work_interval.c
+ 
+-# Virtual memory as BSD sees it: the shared region.
+-0005-vm.patch                   bsd/vm/
++# Virtual memory: shared region and reserved-RAM hole handling.
++0005-vm.patch                   bsd/vm/ osfmk/vm/
+ 
+ # Processes: exec, code signing, entitlements, signals, sockets, system calls.
+ 0006-bsd-process.patch          bsd/kern/ bsd/dev/arm/ bsd/sys/uio_internal.h
 diff --git a/loader/build.sh b/loader/build.sh
 index d85f104..fda6ca1 100755
 --- a/loader/build.sh
@@ -5773,7 +6068,7 @@ index 157be53..1991722 100644
  3:  wfe
      b       3b
 diff --git a/loader/mtkloader.c b/loader/mtkloader.c
-index 2ef85ec..8cc48d5 100644
+index 2ef85ec..bf7f4bd 100644
 --- a/loader/mtkloader.c
 +++ b/loader/mtkloader.c
 @@ -25,6 +25,12 @@
@@ -6040,16 +6335,23 @@ index 2ef85ec..8cc48d5 100644
  
  			dt_prop(w, props[i].name, &subtype, sizeof(subtype));
  			continue;
-@@ -922,7 +985,7 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
+@@ -921,8 +984,14 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
+ 	dt_prop(&w, "random-seed", seed, sizeof(seed));
  	dt_prop_u64(&w, "dram-base", XNU_PHYS_BASE);
  	dt_prop_u64(&w, "dram-size", XNU_MEM_SIZE);
++#if defined(HAKIOS_LOADER_RESERVED_RAM) && HAKIOS_LOADER_RESERVED_RAM_COUNT > 0
++	{
++		static const uint64_t rsv_ram[HAKIOS_LOADER_RESERVED_RAM_COUNT] = HAKIOS_LOADER_RESERVED_RAM;
++		dt_prop(&w, "hakios-reserved-ram", rsv_ram, sizeof(rsv_ram));
++	}
++#endif
  	dt_prop_u32(&w, "debug-enabled", 1);
 -	dt_prop_u32(&w, "display-scale", 2);
 +	dt_prop_u32(&w, "display-scale", 3);
  	dt_prop_u32(&w, "display-rotation", 0);
  	dt_prop_str(&w, "psci-method", "smc");
  	static const uint8_t wifi_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x01 };
-@@ -980,6 +1043,32 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
+@@ -980,6 +1049,32 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
  	dt_begin(&w, "haptics");
  	dt_identity(&w, identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data);
  	dt_end(&w);
@@ -6082,7 +6384,7 @@ index 2ef85ec..8cc48d5 100644
  	dt_end(&w);
  
  	dt_begin(&w, "options");
-@@ -1687,7 +1776,7 @@ static void rescue_log(void)
+@@ -1687,7 +1782,7 @@ static void rescue_log(void)
  #define GICD_BASE   HAKIOS_SOC_GIC_DIST
  #define GICR_SGI    (HAKIOS_SOC_GIC_REDIST + 0x10000)
  
@@ -6091,7 +6393,7 @@ index 2ef85ec..8cc48d5 100644
  static void gic_cpu_prepare(void)
  {
  	uint64_t sre, ctlr;
-@@ -1740,7 +1829,7 @@ static void gic_fix_eoimode(void)
+@@ -1740,7 +1835,7 @@ static void gic_fix_eoimode(void)
  	out("\n");
  }
  
@@ -6100,7 +6402,7 @@ index 2ef85ec..8cc48d5 100644
  static int timer_try(int ppi, int virt)
  {
  	uint64_t f = dbg_freq(), now, grp;
-@@ -1884,6 +1973,7 @@ void watcher_main(void)
+@@ -1884,6 +1979,7 @@ void watcher_main(void)
  		dbg_dec(rd32(kva_to_pa(xsyms.log_len)));
  	}
  	/* Where the first core is: find its PMU in the cpu_dbgapb window, sample PMPCSR. */
@@ -6108,7 +6410,7 @@ index 2ef85ec..8cc48d5 100644
  	{
  		const uint64_t win = HAKIOS_SOC_DEBUG_CORE0; /* cpu_dbgapb, core 0 */
  		uint64_t fb_saved = fbc.base, pmu = 0;
-@@ -1922,6 +2012,7 @@ void watcher_main(void)
+@@ -1922,6 +2018,7 @@ void watcher_main(void)
  		}
  		fbc.base = fb_saved;
  	}
@@ -6116,7 +6418,7 @@ index 2ef85ec..8cc48d5 100644
  	/*
  	 * Is the virtual timer's PPI 27 even reaching the first core? GICR frame 0 is its
  	 * redistributor (SGI/PPI page at +0x10000); pending but not active means the GIC latched
-@@ -2061,8 +2152,8 @@ static uint32_t cpu_mhz(void)
+@@ -2061,8 +2158,8 @@ static uint32_t cpu_mhz(void)
  #define TOUCH_STAGE         HAKIOS_LOADER_SCRATCH
  
  /* The SPI clock mux as we found it, so that Android can be given it back that way. */
@@ -6127,7 +6429,7 @@ index 2ef85ec..8cc48d5 100644
  
  /*
   * The controller keeps its firmware in RAM and loses it at every reset, so whoever boots the
-@@ -2211,6 +2302,96 @@ static void big_cores_clock(void)
+@@ -2211,6 +2308,96 @@ static void big_cores_clock(void)
  }
  #endif /* HAKIOS_LOADER_BIG_CORES_CLOCK */
  
@@ -6224,7 +6526,7 @@ index 2ef85ec..8cc48d5 100644
  static void __attribute__((noreturn)) run_xnu(void)
  {
  	struct payload_info pi;
-@@ -2370,7 +2551,7 @@ static void __attribute__((noreturn)) run_xnu(void)
+@@ -2370,7 +2557,7 @@ static void __attribute__((noreturn)) run_xnu(void)
  		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
  	}
  	/* and the big one off the flash, if it is there (with XNU_ROOT_EMMC the kernel reads it itself) */
@@ -6233,7 +6535,32 @@ index 2ef85ec..8cc48d5 100644
  	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
  	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
  
-@@ -2397,15 +2578,25 @@ static void __attribute__((noreturn)) run_xnu(void)
+@@ -2379,6 +2566,15 @@ static void __attribute__((noreturn)) run_xnu(void)
+ 	uint64_t ba_pa = (dt_pa + dt_len + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+ 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
+ 
++	uint64_t reserved_ram_bytes = 0;
++#if defined(HAKIOS_LOADER_RESERVED_RAM) && HAKIOS_LOADER_RESERVED_RAM_COUNT > 0
++	{
++		static const uint64_t rsv_ram[HAKIOS_LOADER_RESERVED_RAM_COUNT] = HAKIOS_LOADER_RESERVED_RAM;
++		for (unsigned int ri = 0; ri + 1 < HAKIOS_LOADER_RESERVED_RAM_COUNT; ri += 2) {
++			reserved_ram_bytes += rsv_ram[ri + 1];
++		}
++	}
++#endif
+ 	struct boot_args *ba = (struct boot_args *)ba_pa;
+ 	memset(ba, 0, sizeof(*ba));
+ 	ba->revision = 2;
+@@ -2386,7 +2582,7 @@ static void __attribute__((noreturn)) run_xnu(void)
+ 	ba->physBase = XNU_PHYS_BASE;
+ 	ba->virtBase = KERNEL_VIRT_BASE;
+ 	ba->memSize = XNU_MEM_SIZE;
+-	ba->memSizeActual = XNU_MEM_SIZE;
++	ba->memSizeActual = (reserved_ram_bytes < XNU_MEM_SIZE) ? (XNU_MEM_SIZE - reserved_ram_bytes) : XNU_MEM_SIZE;
+ 	ba->topOfKernelData = top;
+ 	ba->deviceTreeP = dt_pa - XNU_SLIDE;
+ 	ba->deviceTreeLength = dt_len;
+@@ -2397,15 +2593,25 @@ static void __attribute__((noreturn)) run_xnu(void)
  	ba->video.v_height = PANEL_H;
  	ba->video.v_depth = 32;
  	memcpy(ba->commandLine, XNU_BOOT_ARGS, sizeof(XNU_BOOT_ARGS));
@@ -6262,7 +6589,7 @@ index 2ef85ec..8cc48d5 100644
  	out_hex(fb_base);
  	out(" pitch ");
  	out_dec(fb_pitch);
-@@ -3108,20 +3299,23 @@ static int boot_choice(void)
+@@ -3108,20 +3314,23 @@ static int boot_choice(void)
  	uint64_t screen = fbc.base;
  
  	fbc.base = 0;
@@ -6291,7 +6618,7 @@ index 2ef85ec..8cc48d5 100644
  }
  
  #if GPU_PROBE
-@@ -3468,6 +3662,562 @@ rails_off:
+@@ -3468,6 +3677,562 @@ rails_off:
  static const char cam_probe_flag[] = "HAKIOS:CAM-PROBE";
  #endif /* CAM_PROBE */
  
@@ -6854,7 +7181,7 @@ index 2ef85ec..8cc48d5 100644
  void mtkloader_main(uint64_t dtb)
  {
  	uint32_t mark = marker_get();
-@@ -3478,7 +4228,8 @@ void mtkloader_main(uint64_t dtb)
+@@ -3478,7 +4243,8 @@ void mtkloader_main(uint64_t dtb)
  	fbcon_init(fb_base, fb_pitch, 0, 1);
  
  	if (mark == MARK_DONE) {
@@ -6864,7 +7191,7 @@ index 2ef85ec..8cc48d5 100644
  		chain_android();
  	}
  	if (mark == MARK_RUNNING) {
-@@ -3488,6 +4239,51 @@ void mtkloader_main(uint64_t dtb)
+@@ -3488,6 +4254,51 @@ void mtkloader_main(uint64_t dtb)
  	}
  
  	plog_reset();
@@ -7134,10 +7461,10 @@ index 598d34d..d2bd567 100755
  [ "$failed" = 0 ] || { echo "tests: FAILED (above)"; exit 1; }
  echo "tests: ok"
 diff --git a/tools/boards.py b/tools/boards.py
-index d66e40d..81935d2 100755
+index d66e40d..751da68 100755
 --- a/tools/boards.py
 +++ b/tools/boards.py
-@@ -66,9 +66,9 @@ SOC_SCHEMA = {
+@@ -66,15 +66,16 @@ SOC_SCHEMA = {
                   'uart0': (A, True), 'cores': (D, True), 'core_shift': (D, True), 'big_cores': (LIST, True),
                   'psci': (('smc', 'hvc'), True), 'debug_core0': (A, False)},
      'blocks': {key: (A, False) for key in (
@@ -7150,7 +7477,14 @@ index d66e40d..81935d2 100755
          'conn_top_misc_off', 'conn_wbg', 'conn_misc_on', 'camsys', 'smi_larb3', 'seninf', 'camsv0', 'camsv1')},
      'cpufreq': {'armpll_big_con1': (X, True), 'big_mhz': (D, True)},
  }
-@@ -91,9 +91,12 @@ BOARD_SCHEMA = {
+ BOARD_SCHEMA = {
+     '': {'name': (S, True), 'description': (S, True), 'soc': (S, True), 'features': (LIST, True)},
+     'loader': {'kernel_load': (A, True), 'chain_stub': (A, True), 'xnu_base': (A, True), 'xnu_size': (A, True),
++               'reserved_ram': (ALIST, False),
+                'marker': (A, True), 'panic_log': (A, True), 'panic_log_size': (X, True), 'scratch': (A, True),
+                'test_buffer': (A, True), 'core_order': (LIST, True), 'system_partition': (S, True),
+                'big_cores_clock': (B, False)},
+@@ -91,9 +92,12 @@ BOARD_SCHEMA = {
  # (The names are those of hakios_board.h, which is where a new one is added.)
  FEATURE_BLOCKS = {
      'emmc-msdc': ('msdc0',),
@@ -7163,7 +7497,7 @@ index d66e40d..81935d2 100755
      'connsys-mt6631': ('spm', 'pwrap', 'gpio', 'toprgu', 'infracfg_ao', 'btif', 'ap_dma_btif_tx', 'conn', 'conn_mcu',
                         'conn_hif_on', 'conn_top_misc_off', 'conn_wbg', 'conn_misc_on'),
      'scp-sensors': ('scp_sram', 'scp_cfg', 'scp_clkctrl', 'topckgen', 'infracfg_ao'),
-@@ -101,19 +104,33 @@ FEATURE_BLOCKS = {
+@@ -101,19 +105,33 @@ FEATURE_BLOCKS = {
                        'mipi_rx', 'seninf', 'camsv1', 'smi_larb3', 'i2c4'),
      'battery-mt6358': ('pwrap',),
      'display-ovl-flip': ('disp_ovl0',),
@@ -7198,6 +7532,67 @@ index d66e40d..81935d2 100755
  }
  # drivers of one part, wired the way one phone has it (docs/drivers.md)
  PART_DRIVERS = ('touch', 'camera', 'connsys')
+@@ -329,8 +347,32 @@ def load(problems=None):
+             partition = loader.get('system_partition')
+             if type(partition) is str and not 1 <= len(partition.strip()) <= 35:
+                 problems.add(f'{where} [loader]', 'system_partition: a GPT partition name, 1 to 35 characters')
++            # validate optional 2 MiB-aligned reserved_ram holes inside [xnu_base, xnu_base + xnu_size)
++            holes = []
++            rsv = loader.get('reserved_ram')
++            if isinstance(rsv, list):
++                if len(rsv) % 2 != 0:
++                    problems.add(f'{where} [loader]', 'reserved_ram: must be [base, size, ...] pairs')
++                elif all(type(v) is int for v in rsv) and type(loader.get('xnu_base')) is int and type(loader.get('xnu_size')) is int:
++                    xbase, xend = loader['xnu_base'], loader['xnu_base'] + loader['xnu_size']
++                    prev_end = xbase
++                    for hi in range(0, len(rsv), 2):
++                        hb, hs = rsv[hi], rsv[hi + 1]
++                        if hs <= 0 or (hb & 0x1fffff) or (hs & 0x1fffff):
++                            problems.add(f'{where} [loader]', f'reserved_ram hole {hb:#x}+{hs:#x}: must be positive 2 MiB-aligned')
++                        elif hb < prev_end or hb + hs > xend:
++                            problems.add(f'{where} [loader]', f'reserved_ram hole {hb:#x}+{hs:#x}: must be sorted, non-overlapping inside xnu_base+xnu_size')
++                        elif hi == 0 and (hb - xbase) < (256 << 20):
++                            problems.add(f'{where} [loader]', f'reserved_ram: first hole {hb:#x} leaves < 256 MiB clean head at xnu_base {xbase:#x}')
++                        else:
++                            holes.append((hb, hs))
++                            prev_end = hb + hs
++
++            def covered_by_hole(addr, sz):
++                return any(hb <= addr and addr + sz <= hb + hs for hb, hs in holes)
++
+             # the pieces of memory the loader is told of must not lie on each other
+-            ramoops, display = data.get('ramoops', {}), data.get('display', {})
++            ramoops, display, connsys = data.get('ramoops', {}), data.get('display', {}), data.get('connsys', {})
+             try:
+                 areas = [('xnu_base + xnu_size', loader['xnu_base'], loader['xnu_size']),
+                          ('marker', loader['marker'], 0x1000),
+@@ -341,6 +383,9 @@ def load(problems=None):
+                          ('the ramoops console', ramoops['console'], ramoops['console_size']),
+                          ('the ramoops pmsg zone', ramoops['pmsg'], ramoops['pmsg_size']),
+                          ('the framebuffer', display['fb_base'], display['fb_size'])]
++                if all(type(connsys.get(k)) is int for k in ('emi', 'emi_size', 'wifi_dma', 'wifi_dma_size')):
++                    areas += [('connsys emi', connsys['emi'], connsys['emi_size']),
++                              ('connsys wifi_dma', connsys['wifi_dma'], connsys['wifi_dma_size'])]
+             except (KeyError, TypeError):
+                 areas = []
+             if any(type(v) is not int for area in areas for v in area[1:]):
+@@ -348,6 +393,8 @@ def load(problems=None):
+             for i, (first, a, a_size) in enumerate(areas):
+                 for second, b, b_size in areas[i + 1:]:
+                     if overlap(a, a_size, b, b_size):
++                        if first == 'xnu_base + xnu_size' and covered_by_hole(b, b_size):
++                            continue
+                         problems.add(where, f'{first} ({a:#x} + {a_size:#x}) and {second} ({b:#x} + {b_size:#x}) overlap')
+         display = data.get('display')
+         if isinstance(display, dict) and all(type(display.get(k)) is int for k in ('fb_pitch', 'width', 'height', 'fb_size')):
+@@ -459,6 +506,7 @@ def platform_text(name, board, soc):
+                 define(macro + '_COUNT', str(len(values[key])))
+             elif kind is ALIST:
+                 define(macro, '{ ' + ', '.join(c_value(A, v) for v in values[key]) + ' }')
++                define(macro + '_COUNT', str(len(values[key])))
+             elif isinstance(kind, tuple):
+                 define(macro, c_string(values[key]))
+             else:
 diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
 index 947c659..e3379bf 100644
 --- a/tools/mesa/air/air_metal.c
