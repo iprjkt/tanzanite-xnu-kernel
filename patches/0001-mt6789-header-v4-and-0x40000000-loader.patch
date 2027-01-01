@@ -19,24 +19,26 @@ index ed2134b..0a9fdd5 100644
  # panic_log = 0x80100000            # the kernel's panic log, outside the kernel's range, kept as well
  # panic_log_size = 0x80000
 diff --git a/devices/_template/soc.toml b/devices/_template/soc.toml
-index 30853be..e81e059 100644
+index 30853be..1fc0f15 100644
 --- a/devices/_template/soc.toml
 +++ b/devices/_template/soc.toml
-@@ -19,9 +19,9 @@ description = "MediaTek ... (MT0000)"
+@@ -19,10 +19,10 @@ description = "MediaTek ... (MT0000)"
  
  # The peripherals' blocks. A feature says which ones it needs (tools/boards.py status NAME).
  [blocks]
 -# topckgen, infracfg_ao, gpio, spm, toprgu, apmixed, pwrap, keypad, scp_sram, scp_cfg, scp_clkctrl,
 -# ap_dma_btif_tx, i2c2, btif, i2c4, spi2, msdc0, msdc1, mipi_rx, mfgcfg, mali, mmsys, disp_mutex0,
 -# smi_common, disp_ovl0, conn, conn_mcu, conn_hif_on, conn_top_misc_off, conn_wbg, conn_misc_on,
+-# camsys, smi_larb3, seninf, camsv0, camsv1: soc/mt6768.toml shows each with its node.
 +# topckgen, infracfg_ao, gpio, eint, spm, toprgu, apmixed, pwrap, keypad, scp_sram, scp_cfg, scp_clkctrl,
 +# ap_dma_btif_tx, i2c0, imp_iic_wrap_w, i2c2, btif, i2c4, i2c5, i2c6, i2c8, imp_iic_wrap_c, imp_iic_wrap_en, spi2, afe, usb0, usb_phy, msdc0, msdc1, ufshci, mipi_rx, mfgcfg, mali, mmsys, disp_mutex0,
 +# smi_common, disp_ovl0, disp_dsi0, conn, conn_mcu, conn_hif_on, conn_top_misc_off, conn_wbg, conn_misc_on,
- # camsys, smi_larb3, seninf, camsv0, camsv1: soc/mt6768.toml shows each with its node.
++# camsys, smi_larb3, smi_larb13, cam_smi_sub0, seninf, camsv0, camsv1, camsv2: soc/mt6768.toml and soc/mt6789.toml show each with its node.
  
  # The big cluster's PLL, for a board's big_cores_clock.
+ # [cpufreq]
 diff --git a/docs/boot-args.md b/docs/boot-args.md
-index b08ae74..65dfc7a 100644
+index b08ae74..2b0389e 100644
 --- a/docs/boot-args.md
 +++ b/docs/boot-args.md
 @@ -2,13 +2,13 @@
@@ -110,7 +112,7 @@ index b08ae74..65dfc7a 100644
 +
 +| Argument | What the source says |
 +| --- | --- |
-+| `mtk_cam` | - Completely inert unless boot-arg mtk_cam=1 is passed (default 0). - Powers ONE slot at a time, probes chip_id + EEPROM, then cleanly drives RST low, gates MCLK off, and drops every power rail (refcounted) back to 0 so zero leakage/heat remains. - Publishes the summary on read-only sysctl kern.haki… |
++| `mtk_cam` | - M2-A (mtk_cam==2): SPM MT6789_POWER_DOMAIN_CAM bring-up, TOPCKGEN/CAMSYS_MAIN clocks, SMI_LARB13 physical DMA bypass + CAM_SMI_4X1_SUB_COMM0 setup, SENINF hardware test-model (640x480 RAW10 color bars) -> CAM_MUX -> CAMSV2 (0x1a092000) IMGO DMA into 32-bit physically contiguous DRAM, clean power-d… |
 +| `mtk_cam_scan` | - mtk_cam_scan=1 additionally scan 7-bit I2C addresses 0x08..0x77 on each slot's bus during probe |
 +
 +### `bsd/dev/mtk_fts.c`
@@ -358,7 +360,7 @@ index 23946fa..4fa2504 100644
 +	mtk_haptic_init();
  }
 diff --git a/kernel/overlay/bsd/dev/hakios_board.h b/kernel/overlay/bsd/dev/hakios_board.h
-index e9ec216..9591316 100644
+index e9ec216..5da308d 100644
 --- a/kernel/overlay/bsd/dev/hakios_board.h
 +++ b/kernel/overlay/bsd/dev/hakios_board.h
 @@ -35,6 +35,8 @@ enum {
@@ -384,7 +386,7 @@ index e9ec216..9591316 100644
  };
  
  struct hakios_board {
-@@ -60,11 +69,11 @@ struct hakios_board {
+@@ -60,13 +69,13 @@ struct hakios_board {
  
  	/* where the chip's blocks are (soc: [blocks]); 0: the SoC file does not say */
  	struct {
@@ -397,8 +399,11 @@ index e9ec216..9591316 100644
 -		uint64_t mmsys, disp_mutex0, smi_common, disp_ovl0;
 +		uint64_t mmsys, disp_mutex0, smi_common, disp_ovl0, disp_dsi0;
  		uint64_t conn, conn_mcu, conn_hif_on, conn_top_misc_off, conn_wbg, conn_misc_on;
- 		uint64_t camsys, smi_larb3, seninf, camsv0, camsv1;
+-		uint64_t camsys, smi_larb3, seninf, camsv0, camsv1;
++		uint64_t camsys, smi_larb3, smi_larb13, cam_smi_sub0, seninf, camsv0, camsv1, camsv2;
  	} blocks;
+ 
+ 	/* the panel and the framebuffer LK leaves on it (board: [display]) */
 diff --git a/kernel/overlay/bsd/dev/hakios_input.c b/kernel/overlay/bsd/dev/hakios_input.c
 index 0797210..9bf3220 100644
 --- a/kernel/overlay/bsd/dev/hakios_input.c
@@ -7483,7 +7488,7 @@ index 598d34d..d275247 100755
  [ "$failed" = 0 ] || { echo "tests: FAILED (above)"; exit 1; }
  echo "tests: ok"
 diff --git a/tools/boards.py b/tools/boards.py
-index d66e40d..f8042cf 100755
+index d66e40d..af12e38 100755
 --- a/tools/boards.py
 +++ b/tools/boards.py
 @@ -66,15 +66,16 @@ SOC_SCHEMA = {
@@ -7493,10 +7498,11 @@ index d66e40d..f8042cf 100755
 -        'topckgen', 'infracfg_ao', 'gpio', 'spm', 'toprgu', 'apmixed', 'pwrap', 'keypad', 'scp_sram', 'scp_cfg',
 -        'scp_clkctrl', 'ap_dma_btif_tx', 'i2c2', 'btif', 'i2c4', 'spi2', 'msdc0', 'msdc1', 'mipi_rx', 'mfgcfg',
 -        'mali', 'mmsys', 'disp_mutex0', 'smi_common', 'disp_ovl0', 'conn', 'conn_mcu', 'conn_hif_on',
+-        'conn_top_misc_off', 'conn_wbg', 'conn_misc_on', 'camsys', 'smi_larb3', 'seninf', 'camsv0', 'camsv1')},
 +        'topckgen', 'infracfg_ao', 'gpio', 'eint', 'spm', 'toprgu', 'apmixed', 'pwrap', 'keypad', 'scp_sram', 'scp_cfg',
 +        'scp_clkctrl', 'ap_dma_btif_tx', 'i2c0', 'imp_iic_wrap_w', 'i2c2', 'btif', 'i2c4', 'i2c5', 'i2c6', 'i2c8', 'imp_iic_wrap_c', 'imp_iic_wrap_en', 'spi2', 'afe', 'usb0', 'usb_phy', 'msdc0', 'msdc1', 'ufshci', 'mipi_rx', 'mfgcfg',
 +        'mali', 'mmsys', 'disp_mutex0', 'smi_common', 'disp_ovl0', 'disp_dsi0', 'conn', 'conn_mcu', 'conn_hif_on',
-         'conn_top_misc_off', 'conn_wbg', 'conn_misc_on', 'camsys', 'smi_larb3', 'seninf', 'camsv0', 'camsv1')},
++        'conn_top_misc_off', 'conn_wbg', 'conn_misc_on', 'camsys', 'smi_larb3', 'smi_larb13', 'cam_smi_sub0', 'seninf', 'camsv0', 'camsv1', 'camsv2')},
      'cpufreq': {'armpll_big_con1': (X, True), 'big_mhz': (D, True)},
  }
  BOARD_SCHEMA = {
@@ -7519,7 +7525,7 @@ index d66e40d..f8042cf 100755
      'connsys-mt6631': ('spm', 'pwrap', 'gpio', 'toprgu', 'infracfg_ao', 'btif', 'ap_dma_btif_tx', 'conn', 'conn_mcu',
                         'conn_hif_on', 'conn_top_misc_off', 'conn_wbg', 'conn_misc_on'),
      'scp-sensors': ('scp_sram', 'scp_cfg', 'scp_clkctrl', 'topckgen', 'infracfg_ao'),
-@@ -101,19 +105,35 @@ FEATURE_BLOCKS = {
+@@ -101,19 +105,36 @@ FEATURE_BLOCKS = {
                        'mipi_rx', 'seninf', 'camsv1', 'smi_larb3', 'i2c4'),
      'battery-mt6358': ('pwrap',),
      'display-ovl-flip': ('disp_ovl0',),
@@ -7528,7 +7534,8 @@ index d66e40d..f8042cf 100755
 +    'torch-sc6601': ('topckgen', 'infracfg_ao', 'gpio', 'i2c5', 'imp_iic_wrap_c'),
 +    'haptic-mt6358': ('pwrap',),
 +    'backlight-mtk-dsi': ('disp_dsi0',),
-+    'camera-mt6789': ('topckgen', 'infracfg_ao', 'gpio', 'i2c2', 'i2c4', 'i2c8', 'imp_iic_wrap_en'),
++    'camera-mt6789': ('topckgen', 'infracfg_ao', 'gpio', 'spm', 'i2c2', 'i2c4', 'i2c8', 'imp_iic_wrap_en',
++                      'camsys', 'smi_larb13', 'cam_smi_sub0', 'seninf', 'camsv2', 'mipi_rx'),
  }
  FEATURE_SECTIONS = {'battery-mt6358': ('battery',), 'connsys-mt6631': ('connsys',), 'display-ovl-flip': ('display',),
 -                    'touch-td4160': ('display',), 'emmc-msdc': ('loader',)}
@@ -7552,11 +7559,11 @@ index d66e40d..f8042cf 100755
 +    'torch-sc6601': 'torch=3 (/dev/hakios-torch, SouthChip SC6601 LED torch on I2C5 @ 0x61); torch_max_s=N',
 +    'haptic-mt6358': 'haptic=5 (/dev/hakios-haptic, MT6366/MT6358 PMIC LDO_VIBR motor); haptic_mv=N, haptic_min_ms=N, haptic_max_s=N',
 +    'backlight-mtk-dsi': 'backlight=1 (AppleARMBacklight + /dev/hakios-backlight + kern.hakios.brightness via MT6789 DSI0 VM_CMD); backlight_min=N, backlight_allow_off=1',
-+    'camera-mt6789': 'mtk_cam=1 (MT6789 camera M1 power/MCLK/I2C sensor probe -> kern.hakios.cam_probe); mtk_cam_scan=1',
++    'camera-mt6789': 'mtk_cam=1 (M1 I2C probe); mtk_cam=2 (+ M2-A CAMSV2 test-model); mtk_cam=3 (+ M2-B SC202V live MIPI CSI-2 -> /dev/mtkcam0); mtk_cam_scan=1',
  }
  # drivers of one part, wired the way one phone has it (docs/drivers.md)
  PART_DRIVERS = ('touch', 'camera', 'connsys')
-@@ -329,8 +349,32 @@ def load(problems=None):
+@@ -329,8 +350,32 @@ def load(problems=None):
              partition = loader.get('system_partition')
              if type(partition) is str and not 1 <= len(partition.strip()) <= 35:
                  problems.add(f'{where} [loader]', 'system_partition: a GPT partition name, 1 to 35 characters')
@@ -7590,7 +7597,7 @@ index d66e40d..f8042cf 100755
              try:
                  areas = [('xnu_base + xnu_size', loader['xnu_base'], loader['xnu_size']),
                           ('marker', loader['marker'], 0x1000),
-@@ -341,6 +385,9 @@ def load(problems=None):
+@@ -341,6 +386,9 @@ def load(problems=None):
                           ('the ramoops console', ramoops['console'], ramoops['console_size']),
                           ('the ramoops pmsg zone', ramoops['pmsg'], ramoops['pmsg_size']),
                           ('the framebuffer', display['fb_base'], display['fb_size'])]
@@ -7600,7 +7607,7 @@ index d66e40d..f8042cf 100755
              except (KeyError, TypeError):
                  areas = []
              if any(type(v) is not int for area in areas for v in area[1:]):
-@@ -348,6 +395,8 @@ def load(problems=None):
+@@ -348,6 +396,8 @@ def load(problems=None):
              for i, (first, a, a_size) in enumerate(areas):
                  for second, b, b_size in areas[i + 1:]:
                      if overlap(a, a_size, b, b_size):
@@ -7609,7 +7616,7 @@ index d66e40d..f8042cf 100755
                          problems.add(where, f'{first} ({a:#x} + {a_size:#x}) and {second} ({b:#x} + {b_size:#x}) overlap')
          display = data.get('display')
          if isinstance(display, dict) and all(type(display.get(k)) is int for k in ('fb_pitch', 'width', 'height', 'fb_size')):
-@@ -459,6 +508,7 @@ def platform_text(name, board, soc):
+@@ -459,6 +509,7 @@ def platform_text(name, board, soc):
                  define(macro + '_COUNT', str(len(values[key])))
              elif kind is ALIST:
                  define(macro, '{ ' + ', '.join(c_value(A, v) for v in values[key]) + ' }')

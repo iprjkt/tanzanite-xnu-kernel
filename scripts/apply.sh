@@ -7,7 +7,7 @@ UPSTREAM="${UPSTREAM:-$ROOT/xnu-kernel-mtk-helio}"
 
 if [ ! -d "$UPSTREAM/.git" ]; then
     echo "error: upstream repo not found at $UPSTREAM" >&2
-    echo "run: git clone --depth 1 https://github.com/oosexgang/xnu-kernel-mtk-helio.git \"$UPSTREAM\"" >&2
+    echo "run: git clone --depth 1 -b mtk https://github.com/oosexgang/hxnu-mainline-kernel.git \"$UPSTREAM\"" >&2
     exit 1
 fi
 

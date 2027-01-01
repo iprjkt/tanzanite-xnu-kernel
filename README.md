@@ -2,7 +2,7 @@
 
 Experimental **HakiOS (Apple XNU `xnu-8796.121.2` + Darwin userland)** device & patch repository for the **Xiaomi Redmi Note 14 4G (`tanzanite`, `24117RN76O`)** powered by the **MediaTek Helio G99-Ultra (`MT6789`)**.
 
-Built on top of [`oosexgang/xnu-kernel-mtk-helio`](https://github.com/oosexgang/xnu-kernel-mtk-helio) (bare-metal `mtkloader` chained in front of Android's kernel in `boot_a`, no UEFI).
+Built on top of [`oosexgang/hxnu-mainline-kernel` (`mtk` branch)](https://github.com/oosexgang/hxnu-mainline-kernel/tree/mtk) (formerly `oosexgang/xnu-kernel-mtk-helio`; bare-metal `mtkloader` chained in front of Android's kernel in `boot_a`, no UEFI).
 
 ## Safety Rules (Read First)
 
@@ -33,6 +33,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 | Flashlight | SouthChip `SC6601` / `SC6601A` sub-PMIC LED1 torch on I2C5 (`0x11017000`, `imp_iic_wrap_c` bit 1, GPIO140/141) @ `0x61` (`/dev/hakios-torch`) |
 | Vibration / Haptics | MT6366/MT6358 PMIC `LDO_VIBR` (`0x1d08`/`0x1e44`, `3.0 V` `regulator-vibrator`) over `pwrap@10026000` (`/dev/hakios-haptic`) |
 | Display Backlight | MT6789 MIPI `DSI0` (`0x14013000`) Video-Mode Command Engine (`DSI_VM_CMD_CON`/`DATA0`) sending DCS `0x51`/`0x53` (`0..4095`, normal + HBM) to `o7_38_0c_0a_dsc_vdo` AMOLED (`AppleARMBacklight` + `/dev/hakios-backlight`) |
+| Camera ISP & Sensors | MT6789 ISP6s (`SPM CAM PD`, `MIPI_RX 0x11c80000`, `SENINF 0x1a004000`, `SMI_LARB13 0x1a001000`, `CAMSV2 0x1a092000`) + 4 sensors on `i2c2`/`i2c4`/`i2c8`: `cam0` S5KHM6 (`0x1ad6@0x10`), `cam1` OV20B40 (`0x5620@0x10`), `cam2` OV02F1B (`0x5602@0x3c`), `cam3` SC202V (`0xeb52@0x36`) (`/dev/mtkcam0`) |
 
 ## Repository Layout
 
@@ -47,6 +48,7 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
 ├── kernel/overlay/bsd/dev/mtk_torch.c           # SouthChip SC6601 sub-PMIC hardware flashlight (/dev/hakios-torch) on I2C5 @ 0x61
 ├── kernel/overlay/bsd/dev/mtk_haptic.c          # MT6366/MT6358 PMIC LDO_VIBR hardware vibration/haptic motor (/dev/hakios-haptic)
 ├── kernel/overlay/bsd/dev/mtk_backlight.c       # MT6789 DSI0 VM_CMD AMOLED backlight driver (AppleARMBacklight + /dev/hakios-backlight)
+├── kernel/overlay/bsd/dev/mtk_cam_tanzanite.c   # MT6789 ISP6s SENINF/CAMSV2 + MIPI CSI-2 camera driver (/dev/mtkcam0)
 ├── kernel/overlay/bsd/dev/mtk_usb.c             # MT6789 MUSB-HDRC USB 2.0 HS Composite Gadget (CDC-ECM en1 + CDC-ACM console)
 ├── userland/com.hakios.dropbear.plist           # LaunchDaemon for Dropbear SSH server in root.apfs
 ├── userland/com.hakios.jbprep.plist             # LaunchDaemon for rootless /var/jb bootstrap prep
@@ -115,11 +117,14 @@ All addresses were read directly from the device's live `/sys/firmware/fdt` and 
     - **Dark & Tinted Icons + Large Icons (Hide App Labels) + Live Wallpaper Snapshot Bridge**: Integrates `Palette18 v2.0.0` (MIT, fetched at build time in `tools/mk-jb.sh`, pruned/downscaled to `@3x` `180 px` + `TableUI/87` in `userland/build.sh` so `boot_a` stays `< 60 MB`), rebinds `Palette18`'s Metal device in `SpringBoard` (`hakios_metal_set_allow_sb` + `rebind_palette18_mtl`), adds `MTLPixelFormatRGBA8Unorm_sRGB` (`71`) raw byte-view copy-in/copy-back in `HakiosMetal` (fixing blank black Tinted Calendar icon — verified `SUN 27` rendered live at exact `(51,178,255)` — while preserving CoreImage's own `.bgra` shader swizzle on `PHImageManager` `'BGRA'` IOSurfaces), and pairs with `com.apple.uikit.eyedropperd` + live `PaperBoardUI` wallpaper `IOSurface` dominant-color bridge (`live_wp_snap=0` opt-out).
     - **Wallpaper Gallery, Custom Photo Wallpapers, Photo Picker YCbCr & Media Import**: Enables `com.apple.duetexpertd` (patching `ATXEnableMobileAssetDataVault` SIGTRAP in `inject.c`) + `com.apple.coreduetd` + `ExtragalacticPoster`/`AegirPoster` (clamping `CAMetalLayer` XR formats `550..555` → `BGRA8Unorm` to prevent `CAMetalLayerInvalid` exceptions) for Add New Wallpaper Gallery; fixes an upstream Mesa 25.0.7 Panfrost `panfrost_set_shader_images()` unbind mask bug (`count + unbind_num_trailing_slots`) and `air_metal.c` `unbind_stage()` that caused `PhotosPosterProvider` to `SIGSEGV` at `0x4c` inside `panfrost_emit_images()` on consecutive compute dispatches; enables per-plane `420f`/`420v` (`R8Unorm`/`RG8Unorm`) IOSurface copy-in and `surface_plane` copy-back (`usage & 0x6`, fixing solid-green `PIParallaxLayerStackRequest` output), BT.601 YCbCr→RGB conversion for non-`backboardd` format-500 callers (fixing pink/green thumbnails in `PhotosPicker`), and full linear format (`RGBA16Float`, `R8Unorm`, `RG8Unorm`, etc.) copy-in/copy-back for `PhotosPosterProvider`/`NeutrinoCore` pooled IOSurfaces; redirects `+[CIContext contextWithOptions:]` / `-[CIContext initWithOptions:]` to Metal in poster extensions, bypasses unsupported `PhotoImaging` MPS guided-filter kernels (`_PIDynamicGuidedProcessorKernel`, `PISegmentationMPSReduceProcessor`, `PISpatioTemporalGuidedFilterProcessor`) via `MTLBlitCommandEncoder` (avoiding `MPSKernel.mm:95` `SIGABRT`), and hooks `+[PFParallaxAssetResource saveImage:toURL:error:]` and `+[PFParallaxLayerStackArchiver saveLayerStack:toURL:options:error:]` / `loadLayerStackFromURL:options:error:` to archive/restore custom photo wallpapers as JPEG/PNG + `hakios_layerstack.plist` instead of hardware HEIC (`-12908` `kVTCouldNotFindVideoEncoderErr`) — verified live end-to-end applying custom photo wallpapers with accurate RGB colors, zero crashes, and persistent reload; hardens `mtk_battery.c` `APART_HUNDREDTHS` to require `>= 6` consecutive unplugged looks and depletion-only override (plus resetting EMA on charger transition) so `tanzanite`'s 4.48 V post-charge surface voltage never discards Android's `RTC_AL_MTH` + `FGADC_CAR` coulomb counter; and ships [`/hakios/bin/import-photo`](userland/src/import_photo.m) (signed via [`tools/adhoc-sign.py`](tools/adhoc-sign.py) with XML + DER Photos TCC entitlements) to import `scp`-copied images into Photos (`assetsd`) and Files.app (`LocalStorage`).
     - **Free Placement Icons & Widgets (`HakiosFreePlace.dylib`)**: Auto-managed invisible `HakiosSpacerIcon : SBLeafIcon` spacers inside Home Screen `SBIconListModel` pages supporting `1×1` icons and `2×2`/`4×2`/`4×4` widgets anywhere on the grid, view-reuse-safe `SBIconView` hiding + passthrough hit-testing, clean stripping from stock `IconState.plist` via `SBIconStateArchiver`, isolated persistence in `/private/var/mobile/Library/Preferences/com.hakios.freeplace.plist`, and `freeplace=0` boot-arg kill-switch.
+  - **Camera Hardware Bring-Up — Milestones M1 & M2** ([`kernel/overlay/bsd/dev/mtk_cam_tanzanite.c`](kernel/overlay/bsd/dev/mtk_cam_tanzanite.c), [`tests/cam_probe_test.c`](tests/cam_probe_test.c), `camera-mt6789`, `mtk_cam=1..3`):
+    - **M1 Sensor Power, MCLK & I2C Probe**: Refcounted shared GPIO rails (`VCAMIO`/`VCAMA`/`VCAMD`), 24 MHz `TOPCKGEN CAMTG` MCLKs, and `IMP_IIC_WRAP_EN` I2C2/4/8 probe verifying all 4 `tanzanite` sensors live (`mask=0xf`: `cam0` S5KHM6 `0x1ad6@0x10`, `cam1` OV20B40 `0x5620@0x10`, `cam2` OV02F1B `0x5602@0x3c`, `cam3` SC202V `0xeb52@0x36`).
+    - **M2-A & M2-B ISP6s MIPI CSI-2 + CAMSV2 Live RAW10 Capture**: Powers on `SPM CAM PD`, ungates TOPCKGEN/CAMSYS clocks, configures `CAM_SMI_4X1_SUB_COMM0` + `SMI_LARB13` physical DMA bypass, routes `SENINF1` Test Model (`640×480` RAW10) and live physical `cam3` SC202V (`CSI_PORT_2B → SENINF_6 → SENINF_MUX1 → CAMSV2`, `1600×1200` MTK-LSB-10 packed RAW10 `CAMSV_PAK=0x09`, `BusSizeCal=1`, BGGR) into 32-bit DRAM exposed on `/dev/mtkcam0` with on-demand `kern.hakios.cam_capture` / `cam_gain` / `cam_exposure` sysctls and clean full hardware power-down after every capture — verified live capturing real `1600×1200` photographs (`0` I2C/DMA errors, `74 ms`).
 
 ## Usage
 
 ```sh
-git clone --depth 1 https://github.com/oosexgang/xnu-kernel-mtk-helio.git
+git clone --depth 1 -b mtk https://github.com/oosexgang/hxnu-mainline-kernel.git xnu-kernel-mtk-helio
 ./scripts/apply.sh
 cd xnu-kernel-mtk-helio
 make check
