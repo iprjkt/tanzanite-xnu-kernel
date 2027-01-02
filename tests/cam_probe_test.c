@@ -108,20 +108,24 @@ static bool larb13_nonsec_init_done;
 
 static uint32_t mipi_ana0, mipi_ana8, mipi_ana9, mipi_setting0;
 static uint32_t mipi_dphy_lane_en, mipi_dphy_lane_sel, mipi_dphy_hs0;
+static uint32_t mipi_csi0_ana0, mipi_csi0_ana1, mipi_csi0_dphy_en, mipi_csi0_dphy_sel;
+static uint32_t mipi_csi1_ana0, mipi_csi1_ana1, mipi_csi1_cphy_ctrl, mipi_csi1_cphy_det;
 
-static uint32_t seninf_top_mux0, seninf_top_phy_csi2;
-static uint32_t seninf1_ctrl, seninf1_tm_ctrl, seninf1_tm_ctl, seninf1_tm_size;
+static uint32_t seninf_top_mux0, seninf_top_phy_csi0, seninf_top_phy_csi1, seninf_top_phy_csi2;
+static uint32_t seninf1_ctrl, seninf1_csi2_ctrl, seninf1_csi2_en, seninf1_tm_ctrl, seninf1_tm_ctl, seninf1_tm_size;
+static uint32_t seninf3_ctrl, seninf3_csi2_ctrl, seninf3_csi2_en, seninf3_csi2_opt, seninf3_csi2_hdr;
 static uint32_t seninf6_ctrl, seninf6_csi2_ctrl, seninf6_csi2_en, seninf6_csi2_s0di, seninf6_csi2_ch0;
 static uint32_t seninf_mux1_ctrl0, seninf_mux1_ctrl1 = (0x1fu << 16), seninf_cam_mux_en;
 
 static uint32_t camsv_mod_en, camsv_fmt_sel, camsv_int_en, camsv_int_st, camsv_sw_ctl;
 static uint32_t camsv_clk_en, camsv_pak, camsv_tg_mode, camsv_tg_vf, camsv_grab_pxl, camsv_grab_lin;
 static uint32_t camsv_xsize, camsv_ysize, camsv_stride, camsv_fbc1, camsv_fbc2;
-static uint32_t camsv_cur_base, camsv_enq_pa[4], camsv_enq_cnt;
+static uint32_t camsv_cur_base, camsv_enq_pa[8], camsv_enq_cnt;
 static bool camsv_dma_fired;
 
-static unsigned sc202v_i2c_writes;
-static bool sc202v_streaming;
+static unsigned sc202v_i2c_writes, ov20b40_i2c_writes, s5khm6_i2c_writes, vcm_i2c_writes;
+static bool sc202v_streaming, ov20b40_streaming, s5khm6_streaming, vcm_active;
+static uint16_t vcm_pos;
 
 struct i2c_model {
 	uint16_t slave_addr;
@@ -129,7 +133,7 @@ struct i2c_model {
 	uint16_t rx_len;
 	uint16_t transac_len;
 	uint16_t intr_stat;
-	uint8_t tx_buf[8];
+	uint8_t tx_buf[16];
 	uint8_t tx_pos;
 	uint8_t rx_buf[8];
 	uint8_t rx_pos;
@@ -187,17 +191,49 @@ i2c_execute(int bus, struct i2c_model *m)
 		return;
 	}
 
-	/* Single-transaction write (SC202V on i2c8 @ 0x36) */
-	if (m->transac_len == 1u && m->tx_len == 3u) {
-		if (bus == 2 && addr7 == 0x36u && gpio_is_high(159u) && gpio_is_high(19u) &&
+	/* Single-transaction writes for VCM (i2c2 @ 0x0c), SC202V (i2c8), OV20B40 (i2c4), S5KHM6 (i2c2) */
+	if (m->transac_len == 1u && m->tx_len >= 2u) {
+		if (bus == 0 && addr7 == 0x0cu && (m->tx_len == 2u || m->tx_len == 3u)) {
+			vcm_i2c_writes++;
+			if (m->tx_len == 2u && m->tx_buf[0] == 0x02u) {
+				vcm_active = (m->tx_buf[1] != 0x01u);
+			} else if (m->tx_len == 3u && m->tx_buf[0] == 0x03u) {
+				vcm_pos = (uint16_t)(((uint16_t)(m->tx_buf[1] & 3u) << 8) | m->tx_buf[2]);
+			}
+			m->intr_stat = 0x0001u;
+			return;
+		}
+		if (bus == 2 && addr7 == 0x36u && m->tx_len == 3u && gpio_is_high(159u) && gpio_is_high(19u) &&
 		    gpio_is_high(18u) && mclk_is_active(3)) {
 			uint8_t val = m->tx_buf[2];
 			sc202v_i2c_writes++;
 			if (reg == 0x0100u) {
 				sc202v_streaming = (val == 0x01u);
-				if (sc202v_streaming) {
-					camsv2_try_fire_dma();
-				}
+				if (sc202v_streaming) camsv2_try_fire_dma();
+			}
+			m->intr_stat = 0x0001u;
+			return;
+		}
+		if (bus == 1 && addr7 == 0x36u && m->tx_len == 3u && gpio_is_high(159u) && gpio_is_high(19u) &&
+		    gpio_is_high(153u) && gpio_is_high(16u) && mclk_is_active(1)) {
+			uint8_t val = m->tx_buf[2];
+			ov20b40_i2c_writes++;
+			if (reg == 0x0100u) {
+				ov20b40_streaming = (val == 0x01u);
+				if (ov20b40_streaming) camsv2_try_fire_dma();
+			}
+			m->intr_stat = 0x0001u;
+			return;
+		}
+		if (bus == 0 && addr7 == 0x10u && m->tx_len >= 4u && (m->tx_len & 1u) == 0u &&
+		    gpio_is_high(159u) && gpio_is_high(151u) && gpio_is_high(15u) &&
+		    gpio_is_high(20u) && mclk_is_active(0)) {
+			uint16_t words = (uint16_t)((m->tx_len - 2u) / 2u);
+			s5khm6_i2c_writes += words;
+			if (reg == 0x0100u && words == 1u) {
+				uint16_t v16 = (uint16_t)(((uint16_t)m->tx_buf[2] << 8) | m->tx_buf[3]);
+				s5khm6_streaming = ((v16 & 0xff00u) == 0x0100u);
+				if (s5khm6_streaming) camsv2_try_fire_dma();
 			}
 			m->intr_stat = 0x0001u;
 			return;
@@ -236,7 +272,6 @@ i2c_execute(int bus, struct i2c_model *m)
 static void
 camsv2_try_fire_dma(void)
 {
-	if (camsv_dma_fired) return;
 	if ((spm_pwr_sta & (1u << 23)) == 0u || infra_mm_cam_prot != 0u) return;
 	if ((camsys_cg & ((1u << 0) | (1u << 6) | (1u << 8) | (1u << 10) | (1u << 11) | (1u << 19))) != 0u) return;
 	for (unsigned p = 0; p < 12u; p++) {
@@ -244,38 +279,52 @@ camsv2_try_fire_dma(void)
 	}
 	if ((seninf_mux1_ctrl0 & 1u) == 0u || (seninf_mux1_ctrl1 & (0x3fu << 16)) == 0u || seninf_cam_mux_en != 0x1fffu) return;
 	if ((camsv_mod_en & 0x15u) != 0x15u || (camsv_clk_en & 0x8005u) != 0x8005u) return;
-	if (camsv_fmt_sel != 1u || camsv_pak != 0x09u) return;
+	if (camsv_fmt_sel != 1u || (camsv_pak != 0x09u && camsv_pak != 0x29u)) return;
 	if ((camsv_tg_mode & 1u) == 0u || (camsv_tg_vf & 1u) == 0u) return;
-	if (camsv_enq_cnt < 2u || (camsv_fbc1 & 0x8800u) != 0x8800u) return;
+	if (camsv_enq_cnt < 1u || (camsv_fbc1 & 0x8800u) != 0x8800u) return;
 
 	uint32_t src = seninf_mux1_ctrl1 & 0xfu;
+	uint32_t sidx = seninf_top_mux0 & 0xfu;
 	if (src == 1u) {
-		/* M2-A Test Model */
 		if ((seninf1_ctrl & 1u) == 0u || (seninf1_tm_ctrl & 1u) == 0u || (seninf1_tm_ctl & 1u) == 0u) return;
-	} else if (src == 8u) {
-		/* M2-B SC202V MIPI CSI-2 on CSI_PORT_2B -> SENINF_6 */
+	} else if (src == 8u && sidx == 5u) {
+		/* SC202V CSI_PORT_2B -> SENINF_6 */
 		if (!sc202v_streaming) return;
-		if ((seninf_top_mux0 & 0xfu) != 5u) return;
 		if ((seninf_top_phy_csi2 & 0x3u) != 0x1u) return;
 		if ((seninf6_ctrl & 1u) == 0u || (seninf6_csi2_ctrl & 1u) == 0u || seninf6_csi2_en != 1u) return;
 		if ((seninf6_csi2_s0di & 0x003f0011u) != 0x002b0011u || (seninf6_csi2_ch0 & 0x100u) == 0u) return;
 		if ((mipi_ana0 & 0x2003u) != 0x2003u || (mipi_ana8 & 0x003f0000u) != 0x003f0000u) return;
 		if (mipi_dphy_lane_sel != 0x80532041u || mipi_dphy_lane_en != 0x0f03u) return;
+	} else if (src == 8u && sidx == 0u) {
+		/* OV20B40 CSI_PORT_0 4-lane D-PHY -> SENINF_1 */
+		if (!ov20b40_streaming) return;
+		if ((seninf_top_phy_csi0 & 0x3u) != 0x1u) return;
+		if ((seninf1_ctrl & 1u) == 0u || (seninf1_csi2_ctrl & 1u) == 0u || seninf1_csi2_en != 0xfu) return;
+		if ((mipi_csi0_ana0 & 0x4703u) != 0x4703u || (mipi_csi0_ana1 & 0x0703u) != 0x0703u) return;
+		if (mipi_csi0_dphy_sel != 0x80403102u || mipi_csi0_dphy_en != 0x0f01u) return;
+	} else if (src == 8u && sidx == 2u) {
+		/* S5KHM6 CSI_PORT_1 3-trio C-PHY -> SENINF_3 */
+		if (!s5khm6_streaming) return;
+		if ((seninf_top_phy_csi1 & 0x303u) != 0x202u) return;
+		if ((seninf3_ctrl & 1u) == 0u || (seninf3_csi2_ctrl & 1u) == 0u || seninf3_csi2_en != 0x7u) return;
+		if ((seninf3_csi2_opt & 1u) == 0u || (seninf3_csi2_hdr & 0x7ffu) != 0x402u) return;
+		if ((mipi_csi1_ana0 & 0x00100003u) != 0x00100003u || (mipi_csi1_ana1 & 0x00100003u) != 0x00100003u) return;
+		if ((mipi_csi1_cphy_ctrl & 0xfu) != 0x7u || (mipi_csi1_cphy_det & 0x10u) == 0u) return;
 	} else {
 		return;
 	}
 
 	uint32_t bytes = (camsv_xsize + 1u) * (camsv_ysize + 1u);
-	for (uint32_t k = 0; k < 2u; k++) {
-		uint8_t *dst = (uint8_t *)pa_to_host(camsv_enq_pa[k]);
-		if (dst != NULL) {
-			for (uint32_t i = 0; i < bytes; i++) {
-				dst[i] = (uint8_t)(0xa0u + ((i + k) & 0x3fu));
-			}
+	uint32_t idx = camsv_enq_cnt - 1u;
+	uint8_t *dst = (uint8_t *)pa_to_host(camsv_enq_pa[idx]);
+	if (dst != NULL) {
+		for (uint32_t i = 0; i < bytes; i++) {
+			dst[i] = (uint8_t)(0xa0u + ((i + idx) & 0x3fu));
 		}
 	}
 	camsv_int_st = (1u << 0) | (1u << 6) | (1u << 11) | (1u << 12);
-	camsv_fbc2 = (2u << 8) | 2u;
+	uint32_t wcnt = ((camsv_fbc2 >> 8) & 0xffu) + 1u;
+	camsv_fbc2 = (wcnt << 8) | wcnt;
 	camsv_dma_fired = true;
 }
 
@@ -300,6 +349,12 @@ cam_test_rd32(vm_offset_t base, uint32_t off)
 	}
 	if (base == BASE_CAMSYS && off == 0x0000u) return camsys_cg;
 	if (base == BASE_MIPI_RX) {
+		if (off == 0x0000u) return mipi_csi0_ana0;
+		if (off == 0x1000u) return mipi_csi0_ana1;
+		if (off == 0x4000u) return mipi_csi1_ana0;
+		if (off == 0x5000u) return mipi_csi1_ana1;
+		if (off == 0x7000u) return mipi_csi1_cphy_ctrl;
+		if (off == 0x7018u) return mipi_csi1_cphy_det;
 		if (off == 0x9000u) return mipi_ana0;
 		if (off == 0x9020u) return mipi_ana8;
 		if (off == 0x9024u) return mipi_ana9;
@@ -307,10 +362,14 @@ cam_test_rd32(vm_offset_t base, uint32_t off)
 		if (off == 0xa020u) return mipi_dphy_hs0;
 	}
 	if (base == BASE_SENINF) {
+		if (off == 0x0060u) return seninf_top_phy_csi0;
+		if (off == 0x0064u) return seninf_top_phy_csi1;
 		if (off == 0x0068u) return seninf_top_phy_csi2;
 		if (off == 0x0d04u) return seninf_mux1_ctrl1;
 		if (off == 0x0d30u) return camsv_dma_fired ? ((camsv_ysize + 1u) << 16 | (camsv_grab_pxl >> 16)) : 0u;
 		if (off == 0x0548u && camsv_dma_fired) return 0x04b00640u;
+		if (off == 0x2a04u) return seninf3_csi2_opt;
+		if (off == 0x2a08u) return seninf3_csi2_hdr;
 		if (off == 0x5adcu && camsv_dma_fired) return 0x04b0u;
 		if (off == 0x5ad0u && camsv_dma_fired) return 0x000204b0u;
 	}
@@ -381,7 +440,15 @@ cam_test_wr32(vm_offset_t base, uint32_t off, uint32_t v)
 		if (off >= 0x0200u && off < 0x0230u) larb13_ostdl[(off - 0x0200u) / 4u] = v;
 		else if (off >= 0x0380u && off < 0x03b0u) larb13_nonsec[(off - 0x0380u) / 4u] = v;
 	} else if (base == BASE_MIPI_RX) {
-		if (off == 0x9000u) mipi_ana0 = v;
+		if (off == 0x0000u) mipi_csi0_ana0 = v;
+		else if (off == 0x1000u) mipi_csi0_ana1 = v;
+		else if (off == 0x2000u) mipi_csi0_dphy_en = v;
+		else if (off == 0x2004u) mipi_csi0_dphy_sel = v;
+		else if (off == 0x4000u) mipi_csi1_ana0 = v;
+		else if (off == 0x5000u) mipi_csi1_ana1 = v;
+		else if (off == 0x7000u) mipi_csi1_cphy_ctrl = v;
+		else if (off == 0x7018u) mipi_csi1_cphy_det = v;
+		else if (off == 0x9000u) mipi_ana0 = v;
 		else if (off == 0x9020u) mipi_ana8 = v;
 		else if (off == 0x9024u) mipi_ana9 = v;
 		else if (off == 0x90f0u) mipi_setting0 = v;
@@ -390,14 +457,23 @@ cam_test_wr32(vm_offset_t base, uint32_t off, uint32_t v)
 		else if (off == 0xa020u) mipi_dphy_hs0 = v;
 	} else if (base == BASE_SENINF) {
 		if (off == 0x0010u) seninf_top_mux0 = v;
+		else if (off == 0x0060u) seninf_top_phy_csi0 = v;
+		else if (off == 0x0064u) seninf_top_phy_csi1 = v;
 		else if (off == 0x0068u) seninf_top_phy_csi2 = v;
 		else if (off == 0x0200u) seninf1_ctrl = v;
+		else if (off == 0x0210u) seninf1_csi2_ctrl = v;
 		else if (off == 0x0220u) seninf1_tm_ctrl = v;
 		else if (off == 0x0410u) seninf_cam_mux_en = v;
 		else if (off == 0x0608u) seninf1_tm_ctl = v;
 		else if (off == 0x060cu) seninf1_tm_size = v;
+		else if (off == 0x0a00u) seninf1_csi2_en = v;
 		else if (off == 0x0d00u) seninf_mux1_ctrl0 = v;
 		else if (off == 0x0d04u) seninf_mux1_ctrl1 = v;
+		else if (off == 0x2200u) seninf3_ctrl = v;
+		else if (off == 0x2210u) seninf3_csi2_ctrl = v;
+		else if (off == 0x2a00u) seninf3_csi2_en = v;
+		else if (off == 0x2a04u) seninf3_csi2_opt = v;
+		else if (off == 0x2a08u) seninf3_csi2_hdr = v;
 		else if (off == 0x5200u) seninf6_ctrl = v;
 		else if (off == 0x5210u) seninf6_csi2_ctrl = v;
 		else if (off == 0x5a00u) seninf6_csi2_en = v;
@@ -407,8 +483,14 @@ cam_test_wr32(vm_offset_t base, uint32_t off, uint32_t v)
 		if (off == 0x0010u) camsv_mod_en = v;
 		else if (off == 0x0014u) camsv_fmt_sel = v;
 		else if (off == 0x0018u) camsv_int_en = v;
-		else if (off == 0x0020u) camsv_sw_ctl = (v == 1u) ? 0x3u : v;
-		else if (off == 0x002cu && (v & 1u) && camsv_enq_cnt < 4u) camsv_enq_pa[camsv_enq_cnt++] = camsv_cur_base;
+		else if (off == 0x0020u) {
+			camsv_sw_ctl = (v == 1u) ? 0x3u : v;
+			if (v == 4u) { camsv_enq_cnt = 0u; camsv_fbc2 = 0u; camsv_int_st = 0u; }
+		}
+		else if (off == 0x002cu && (v & 1u) && camsv_enq_cnt < 8u) {
+			camsv_enq_pa[camsv_enq_cnt++] = camsv_cur_base;
+			if (camsv_tg_vf & 1u) camsv2_try_fire_dma();
+		}
 		else if (off == 0x0030u) camsv_clk_en = v;
 		else if (off == 0x004cu) camsv_pak = v;
 		else if (off == 0x0130u) camsv_tg_mode = v;
@@ -653,6 +735,46 @@ m2b_sc202v_mipi_capture_and_power_down(void)
 	}
 }
 
+static void
+m3_ov20b40_front_dphy_capture_and_power_down(void)
+{
+	boot_args = "mtk_cam=2";
+	mtk_cam_tanzanite_init();
+	camsv_dma_fired = false;
+
+	cam_m2_run_mode(CAM_MODE_OV20B40_720P);
+	CHECK(ov20b40_i2c_writes >= 530u, "expected >=530 OV20B40 writes, got %u", ov20b40_i2c_writes);
+	CHECK(camsv_dma_fired && cam_m2_ready, "OV20B40 720p DMA failed (%s)", cam_m2_summary);
+	CHECK(strstr(cam_m2_summary, "mode=ov20b40-720p ok=1 ") != NULL, "summary=%s", cam_m2_summary);
+	CHECK(camsv_grab_pxl == (1280u << 16) && camsv_grab_lin == (720u << 16), "OV20B40 1280x720 grab");
+	CHECK(camsv_stride == (1600u | 0x08010000u), "OV20B40 stride=%#x", camsv_stride);
+	CHECK(!ov20b40_streaming, "OV20B40 must stream OFF after capture");
+	CHECK((mipi_csi0_ana0 & 0x3u) == 0u && (mipi_csi0_ana1 & 0x3u) == 0u && mipi_csi0_dphy_en == 0u,
+	    "CSI_PORT_0 D-PHY not powered off");
+	check_m2_powered_down();
+}
+
+static void
+m3_s5khm6_main_cphy_capture_and_power_down(void)
+{
+	boot_args = "mtk_cam=2";
+	mtk_cam_tanzanite_init();
+	camsv_dma_fired = false;
+
+	cam_m2_run_mode(CAM_MODE_S5KHM6_1080P);
+	CHECK(s5khm6_i2c_writes >= 8900u, "expected >=8900 S5KHM6 16-bit writes, got %u", s5khm6_i2c_writes);
+	CHECK(camsv_dma_fired && cam_m2_ready, "S5KHM6 1080p C-PHY DMA failed (%s)", cam_m2_summary);
+	CHECK(strstr(cam_m2_summary, "mode=s5khm6-1080p ok=1 ") != NULL, "summary=%s", cam_m2_summary);
+	CHECK(camsv_grab_pxl == (1920u << 16) && camsv_grab_lin == (1080u << 16), "S5KHM6 1920x1080 grab");
+	CHECK(camsv_pak == 0x29u && camsv_stride == (2400u | 0x08030000u), "S5KHM6 2-pix pak=%#x stride=%#x", camsv_pak, camsv_stride);
+	CHECK(!s5khm6_streaming, "S5KHM6 must stream OFF after capture");
+	CHECK(vcm_i2c_writes >= 7u && !vcm_active && vcm_pos == 0u,
+	    "VCM AF init/move/standby check (writes=%u active=%u pos=%u)", vcm_i2c_writes, vcm_active ? 1u : 0u, vcm_pos);
+	CHECK((mipi_csi1_ana0 & 0x3u) == 0u && (mipi_csi1_ana1 & 0x3u) == 0u && mipi_csi1_cphy_ctrl == 0u,
+	    "CSI_PORT_1 C-PHY not powered off");
+	check_m2_powered_down();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -663,6 +785,8 @@ main(int argc, char **argv)
 		{ "probe_all_four_and_power_down", probe_all_four_and_power_down },
 		{ "m2_test_model_dma_and_power_down", m2_test_model_dma_and_power_down },
 		{ "m2b_sc202v_mipi_capture_and_power_down", m2b_sc202v_mipi_capture_and_power_down },
+		{ "m3_ov20b40_front_dphy_capture_and_power_down", m3_ov20b40_front_dphy_capture_and_power_down },
+		{ "m3_s5khm6_main_cphy_capture_and_power_down", m3_s5khm6_main_cphy_capture_and_power_down },
 	};
 	if (argc < 2) {
 		for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {

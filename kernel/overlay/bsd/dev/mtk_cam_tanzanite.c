@@ -65,6 +65,7 @@
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include "hakios_board.h"
+#include "mtk_cam_tanzanite_tables.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -95,6 +96,7 @@ extern void delay(int usec);
 #define TOP_CLK_CFG_14_CLR      0x00f8u
 #define TOP_CAMTG_MUX_24M       1u      /* univpll_192m_d8 = 24 MHz */
 #define TOP_CAM_MUX_312M        7u      /* univpll_d4_d2 = 312 MHz */
+#define TOP_CAM_MUX_416M        5u      /* univpll_d6 = 416 MHz */
 #define TOP_SENINF_MUX_312M     3u      /* univpll_d4_d2 = 312 MHz */
 #define TOP_CAMTM_MUX_208M      1u      /* univpll_d7 / camtm */
 
@@ -146,8 +148,17 @@ static const uint8_t smi_larb13_bwl[SMI_LARB13_PORT_COUNT] = {
 };
 
 /* ---- MT6789 MIPI_RX_ANA (0x11c80000, size 0x10000) ---- */
+#define MIPIRX_CSI0_ANA0_OFF    0x0000u /* CSI_PORT_0 analog A (cam1 OV20B40) */
+#define MIPIRX_CSI0_ANA1_OFF    0x1000u /* CSI_PORT_0 analog B (cam1 OV20B40) */
+#define MIPIRX_CSI0_DPHY_OFF    0x2000u /* CSI_PORT_0 D-PHY digital top */
+#define MIPIRX_CSI1_ANA0_OFF    0x4000u /* CSI_PORT_1 analog A (cam0 S5KHM6) */
+#define MIPIRX_CSI1_ANA1_OFF    0x5000u /* CSI_PORT_1 analog B (cam0 S5KHM6) */
+#define MIPIRX_CSI1_CPHY_OFF    0x7000u /* CSI_PORT_1 C-PHY digital top */
 #define MIPIRX_CSI2B_ANA_OFF    0x9000u /* CSI_PORT_2B analog block (cam3 SC202V) */
 #define MIPIRX_CSI2_DPHY_OFF    0xa000u /* CSI_PORT_2 D-PHY digital top */
+
+#define CPHY_RX_CTRL            0x0000u /* bit0..3: TRIO0..3 enable */
+#define CPHY_RX_DETECT_CTRL     0x0018u /* bit 4: settle/sync enable (hal_csirx_cphy_init) */
 
 #define CDPHY_RX_ANA_0          0x0000u
 #define CDPHY_RX_ANA_1          0x0004u
@@ -211,8 +222,9 @@ static const uint8_t smi_larb13_bwl[SMI_LARB13_PORT_COUNT] = {
 
 #define SENINF_SRC_TEST_MODEL   1u
 #define SENINF_SRC_MIPI_SENSOR  8u
-#define SENINF_IDX_1            0u
-#define SENINF_IDX_6            5u      /* CSI_PORT_2B -> SENINF_6 */
+#define SENINF_IDX_1            0u      /* CSI_PORT_0  -> SENINF_1 (cam1 OV20B40 / TM) */
+#define SENINF_IDX_3            2u      /* CSI_PORT_1  -> SENINF_3 (cam0 S5KHM6) */
+#define SENINF_IDX_6            5u      /* CSI_PORT_2B -> SENINF_6 (cam3 SC202V) */
 
 /* ---- MT6789 ISP6s CAMSV2 (0x1a092000, size 0x1000) ---- */
 #define CAMSV_MODULE_EN         0x0010u /* TG_EN(0), PAK_EN(2), PAK_SEL(3), IMGO_EN(4), DB_EN(30) */
@@ -257,13 +269,25 @@ static const uint8_t smi_larb13_bwl[SMI_LARB13_PORT_COUNT] = {
 #define CAMSV_INT_SW_PASS1_DON  (1u << 12)
 #define CAMSV_INT_ENABLE_VAL    0x00031871u
 
-/* ---- M2-A (640x480 TM) & M2-B (1600x1200 SC202V) RAW10 DMA geometries ---- */
+/* ---- M2/M3 capture modes & RAW10 DMA geometries ---- */
+enum cam_m3_mode {
+	CAM_MODE_OFF            = 0,
+	CAM_MODE_OV20B40_720P   = 1, /* cam1 front 1280x720  RAW10 (4-lane D-PHY, CSI_PORT_0) */
+	CAM_MODE_TEST_MODEL     = 2, /* SENINF1 TM  640x480  RAW10 */
+	CAM_MODE_SC202V_MACRO   = 3, /* cam3 macro 1600x1200 RAW10 (1-lane D-PHY, CSI_PORT_2B) */
+	CAM_MODE_S5KHM6_1080P   = 4, /* cam0 main  1920x1080 RAW10 (3-trio C-PHY, CSI_PORT_1) */
+	CAM_MODE_OV20B40_5MP    = 5, /* cam1 front 2592x1944 RAW10 (4-lane D-PHY, CSI_PORT_0) */
+	CAM_MODE_S5KHM6_12MP    = 6, /* cam0 main  4000x3000 RAW10 (3-trio C-PHY, CSI_PORT_1) */
+};
+
 #define CAM_M2A_WIDTH           640u
 #define CAM_M2A_HEIGHT          480u
 #define CAM_M2A_STRIDE          800u    /* 640 * 10 / 8 */
 #define CAM_M2B_WIDTH           1600u
 #define CAM_M2B_HEIGHT          1200u
 #define CAM_M2B_STRIDE          2000u   /* 1600 * 10 / 8 */
+#define CAM_M3_DMA_PREF_BYTES   0x01000000u /* 16 MiB: 3x 1080p ring or 1x 12MP still */
+#define CAM_M3_DMA_MIN_BYTES    0x00800000u /*  8 MiB fallback: 3x 1080p ring */
 #define CAM_M2_POISON           0x5au
 
 /* ---- MT6983-compatible I2C registers (same layout proven on MT6789 i2c0/i2c5/i2c6) ---- */
@@ -291,7 +315,8 @@ static const uint8_t smi_larb13_bwl[SMI_LARB13_PORT_COUNT] = {
 #define CAM_I2C_CTL_WRRD        ((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5))
 #define CAM_I2C_STAT_COMP       (1u << 0)
 #define CAM_I2C_STAT_ERR_MASK   0x000eu
-#define CAM_I2C_TIMING_SAFE     0x0528u /* ~60 kHz robust open-drain */
+#define CAM_I2C_TIMING_SAFE     0x0528u /* ~52 kHz robust open-drain */
+#define CAM_I2C_TIMING_FAST     0x0114u /* ~312 kHz Fast-Mode for large sensor init tables */
 
 /* ---- MT6789 camera I2C GPIO pins (pinctrl-mtk-mt6789.h, mode 1) ---- */
 #define GPIO_I2C2_SCL           134u
@@ -394,11 +419,6 @@ static const struct cam_slot_cfg cam_slots[4] = {
 };
 
 /* SC202V / SC202CS 1600x1200 RAW10 1-lane MIPI init table (sc202csmacromipi_Sensor.c, 4x analog gain) */
-struct cam_reg_u8 {
-	uint16_t reg;
-	uint8_t val;
-};
-
 static const struct cam_reg_u8 sc202v_init_1600x1200[] = {
 	{ 0x0100u, 0x00u }, { 0x36e9u, 0x80u }, { 0x36e9u, 0x24u }, { 0x301fu, 0x01u },
 	{ 0x3301u, 0xffu }, { 0x3304u, 0x68u }, { 0x3306u, 0x40u }, { 0x3308u, 0x08u },
@@ -438,7 +458,7 @@ struct cam_probe_result {
 	uint16_t last_i2c_st;
 };
 
-static vm_offset_t c_topckgen, c_infra, c_gpio, c_spm, c_impen;
+static vm_offset_t c_topckgen, c_infra, c_gpio, c_spm, c_impen, c_pwrap;
 static vm_offset_t c_camsys, c_larb13, c_smi_sub0, c_seninf, c_camsv2, c_mipi_rx;
 static vm_offset_t c_i2c[CAM_BUS_COUNT];
 static struct cam_probe_result cam_results[4];
@@ -461,8 +481,20 @@ static bool cam_m2_ready;
 static bool cam_m2_dev_made;
 static uint32_t cam_m2_busy;
 static uint32_t cam_m2_seq;
-static uint32_t cam_m2_gain = 0x03u;       /* SC202V reg 0x3e09 coarse gain (0=1x,1=2x,3=4x,7=8x,0xf=16x) */
-static uint32_t cam_m2_exposure = 0x04dcu; /* SC202V half-lines (0x04dc = 1244 ~ 33ms @ 30fps) */
+static uint32_t cam_m2_gain = 0x04u;       /* coarse gain 0..15 (0=1x,1=2x,3=4x,7=8x,15=16x) */
+static uint32_t cam_m2_exposure = 2600u;   /* exposure lines/half-lines (16..6200) */
+static uint32_t cam_m3_focus = 380u;       /* S5KHM6 VCM DAC position (0..1023, GT9764/PD9302 @ i2c2 0x0c) */
+static uint8_t  cam_m3_vcm_addr7 = 0x0cu;
+static uint32_t cam_m3_ae_dirty;
+static uint32_t cam_m3_af_dirty;
+static uint32_t cam_m3_vcm_ok;
+static uint32_t cam_m3_read_slot = 0xffffffffu; /* pinned slot during /dev/mtkcam0 uiomove (zero tearing) */
+static uint32_t cam_m3_stream_target;      /* requested continuous mode (0=stop, 1..5=run) */
+static uint32_t cam_m3_stream_active;      /* currently active streaming mode (0=idle) */
+#ifndef HAKIOS_MMIO_TEST
+static uint32_t cam_m3_stream_thread_up;
+#endif
+static uint64_t cam_m3_last_read_ns;       /* idle watchdog timestamp */
 static uint64_t cam_m2_capture_time;
 static char cam_m2_summary[384] = "disabled";
 
@@ -709,6 +741,126 @@ cam_i2c_write8(enum cam_bus_id bus, uint8_t addr7, uint16_t reg, uint8_t val)
 	return false;
 }
 
+static void
+cam_i2c_set_fast(enum cam_bus_id bus, bool fast)
+{
+	if (bus >= CAM_BUS_COUNT) {
+		return;
+	}
+	uint16_t t = fast ? CAM_I2C_TIMING_FAST : CAM_I2C_TIMING_SAFE;
+	cam_wr16(c_i2c[bus], CAM_I2C_TIMING, t);
+	cam_wr16(c_i2c[bus], CAM_I2C_LTIMING, t);
+	cam_dsb();
+}
+
+static bool
+cam_i2c_write_bytes(enum cam_bus_id bus, uint8_t addr7, const uint8_t *buf, uint16_t len)
+{
+	if (bus >= CAM_BUS_COUNT || len == 0u || len > 16u) {
+		return false;
+	}
+	vm_offset_t base = c_i2c[bus];
+
+	cam_wr16(base, CAM_I2C_INTR_STAT, 0x03ffu);
+	cam_wr16(base, CAM_I2C_FIFO_ADDR_CLR, 1u);
+	cam_wr16(base, CAM_I2C_INTR_MASK, 0u);
+	cam_wr16(base, CAM_I2C_CONTROL, CAM_I2C_CTL_WR);
+	cam_wr16(base, CAM_I2C_SLAVE_ADDR1, (uint16_t)(addr7 << 1));
+	cam_wr16(base, CAM_I2C_TRANSFER_LEN, len);
+	cam_wr16(base, CAM_I2C_TRANSFER_AUX, 0u);
+	cam_wr16(base, CAM_I2C_TRANSAC_LEN, 1u);
+	cam_wr16(base, CAM_I2C_DELAY_LEN, 2u);
+
+	for (uint16_t i = 0; i < len; i++) {
+		cam_wr8(base, CAM_I2C_DATA_PORT, buf[i]);
+	}
+	cam_dsb();
+	cam_wr16(base, CAM_I2C_START, 1u);
+
+	for (uint32_t spin = 0; spin < 50000u; spin++) {
+		uint16_t st = cam_rd16(base, CAM_I2C_INTR_STAT);
+		if (st & (CAM_I2C_STAT_COMP | CAM_I2C_STAT_ERR_MASK)) {
+			bool ok = (st & CAM_I2C_STAT_ERR_MASK) == 0u;
+			cam_wr16(base, CAM_I2C_INTR_STAT, 0x03ffu);
+			if (!ok) {
+				cam_i2c_reset_bus(base);
+			}
+			return ok;
+		}
+		delay(1);
+	}
+
+	cam_i2c_reset_bus(base);
+	return false;
+}
+
+static bool
+cam_i2c_write16(enum cam_bus_id bus, uint8_t addr7, uint16_t reg, uint16_t val)
+{
+	uint8_t b[4] = {
+		(uint8_t)(reg >> 8), (uint8_t)(reg & 0xffu),
+		(uint8_t)(val >> 8), (uint8_t)(val & 0xffu),
+	};
+	return cam_i2c_write_bytes(bus, addr7, b, 4u);
+}
+
+static void
+cam_i2c_write8_table(enum cam_bus_id bus, uint8_t addr7,
+    const struct cam_reg_u8 *tbl, size_t count, uint32_t *ok_cnt, uint32_t *fail_cnt)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (cam_i2c_write8(bus, addr7, tbl[i].reg, tbl[i].val)) {
+			(*ok_cnt)++;
+		} else {
+			(*fail_cnt)++;
+		}
+	}
+}
+
+static bool
+cam_s5k_special_reg(uint16_t r)
+{
+	return r == 0xfcfcu || r == 0x6028u || r == 0x602au || r == 0x6f12u ||
+	    r == 0x0100u || r == 0x0103u || r == 0x6010u;
+}
+
+static void
+cam_i2c_write16_table(enum cam_bus_id bus, uint8_t addr7,
+    const struct cam_reg_u16 *tbl, size_t count, uint32_t *ok_cnt, uint32_t *fail_cnt)
+{
+	size_t i = 0;
+	while (i < count) {
+		size_t run = 1;
+		if (!cam_s5k_special_reg(tbl[i].reg)) {
+			while (run < 6u && (i + run) < count &&
+			    !cam_s5k_special_reg(tbl[i + run].reg) &&
+			    tbl[i + run].reg == (uint16_t)(tbl[i + run - 1u].reg + 2u)) {
+				run++;
+			}
+		}
+		if (run > 1u) {
+			uint8_t buf[14];
+			buf[0] = (uint8_t)(tbl[i].reg >> 8);
+			buf[1] = (uint8_t)(tbl[i].reg & 0xffu);
+			for (size_t k = 0; k < run; k++) {
+				buf[2u + k * 2u] = (uint8_t)(tbl[i + k].val >> 8);
+				buf[3u + k * 2u] = (uint8_t)(tbl[i + k].val & 0xffu);
+			}
+			if (cam_i2c_write_bytes(bus, addr7, buf, (uint16_t)(2u + run * 2u))) {
+				*ok_cnt += (uint32_t)run;
+				i += run;
+				continue;
+			}
+		}
+		if (cam_i2c_write16(bus, addr7, tbl[i].reg, tbl[i].val)) {
+			(*ok_cnt)++;
+		} else {
+			(*fail_cnt)++;
+		}
+		i++;
+	}
+}
+
 /* ---- Slot power sequencing & chip_id probe (M1) ---- */
 static void
 cam_slot_power_on(const struct cam_slot_cfg *s)
@@ -863,7 +1015,7 @@ cam_m2_topclks_on(struct cam_m2_clk_save *sv)
 	sv->cfg14 = cam_rd32(c_topckgen, TOP_CLK_CFG_14);
 
 	cam_wr32(c_topckgen, TOP_CLK_CFG_2_CLR, (0xfu << 16) | (1u << 23));
-	cam_wr32(c_topckgen, TOP_CLK_CFG_2_SET, TOP_CAM_MUX_312M << 16);
+	cam_wr32(c_topckgen, TOP_CLK_CFG_2_SET, TOP_CAM_MUX_416M << 16);
 	cam_wr32(c_topckgen, TOP_CLK_CFG_UPDATE, 1u << 10);
 
 	cam_wr32(c_topckgen, TOP_CLK_CFG_10_CLR, (0x7u << 16) | (1u << 23) | (0x7u << 24) | (1u << 31));
@@ -1038,7 +1190,7 @@ cam_m2_smi_init(void)
 }
 
 static uint32_t
-cam_m2_seninf_mux_route(uint32_t seninf_idx, uint32_t src_sel)
+cam_m2_seninf_mux_route(uint32_t seninf_idx, uint32_t src_sel, uint32_t pix_mode)
 {
 	/* Route seninf_idx -> SENINF_MUX1 (bits [3:0]) */
 	cam_wr32(c_seninf, SENINF_TOP_MUX_CTRL_0, seninf_idx & 0xfu);
@@ -1047,7 +1199,7 @@ cam_m2_seninf_mux_route(uint32_t seninf_idx, uint32_t src_sel)
 	/* Preserve RG_SENINF_MUX_FIFO_PUSH_EN [21:16] (hardware default 0x1f/0x3f) */
 	uint32_t m1_ctl1 = cam_rd32(c_seninf, SENINF_MUX1_CTRL_1);
 	uint32_t m1_ctl1_rst = m1_ctl1;
-	m1_ctl1 = (m1_ctl1 & ~0x0000030fu) | (src_sel & 0xfu);
+	m1_ctl1 = (m1_ctl1 & ~0x0000030fu) | ((pix_mode & 0x3u) << 8) | (src_sel & 0xfu);
 	if ((m1_ctl1 & (0x3fu << 16)) == 0u) {
 		m1_ctl1 |= (0x3fu << 16);
 	}
@@ -1081,7 +1233,7 @@ cam_m2_seninf_mux_route(uint32_t seninf_idx, uint32_t src_sel)
 static uint32_t
 cam_m2_seninf_tm_start(uint32_t width, uint32_t height)
 {
-	uint32_t m1_rst = cam_m2_seninf_mux_route(SENINF_IDX_1, SENINF_SRC_TEST_MODEL);
+	uint32_t m1_rst = cam_m2_seninf_mux_route(SENINF_IDX_1, SENINF_SRC_TEST_MODEL, 0u);
 
 	cam_wr32(c_seninf, SENINF_TM_CTRL_OFF(SENINF_IDX_1),
 	    cam_rd32(c_seninf, SENINF_TM_CTRL_OFF(SENINF_IDX_1)) | 0x1u);
@@ -1108,7 +1260,7 @@ cam_m2_seninf_tm_stop(void)
 	cam_dsb();
 }
 
-/* ---- MT6789 MIPI CSI-2 D-PHY RX setup for CSI_PORT_2B -> SENINF_6 (cam3 SC202V, 1-lane) ---- */
+/* ---- MT6789 MIPI CSI-2 D-PHY & C-PHY RX helpers (CSI_PORT_0, CSI_PORT_1, CSI_PORT_2B) ---- */
 static void
 cam_m2_phya_power(uint32_t ana_off, bool on)
 {
@@ -1134,6 +1286,39 @@ cam_m2_phya_power(uint32_t ana_off, bool on)
 	}
 }
 
+static void
+cam_m2_phya_init(uint32_t ana)
+{
+	uint32_t v;
+	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_1);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_1, (v & ~0x00070f77u) | 0x00020844u);
+	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_2);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_2, (v & ~0x77031f1fu) | 0x44001010u);
+	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_3);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_3, (v & ~0x00001f1fu) | 0x00001010u);
+	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_4);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_4, (v & ~0x00001f1fu) | 0x00001010u);
+	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_5);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_5, (v & ~0x0000ff7fu) | 0x00000077u);
+	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_9);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_9, (v & ~0xffff0000u) | 0x30030000u);
+	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_SETTING_0);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_SETTING_0, (v & ~(0x3u << 16)) | (0x2u << 16));
+}
+
+static void
+cam_m2_dphy_init(uint32_t dphy)
+{
+	cam_wr32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE0_HS,
+	    cam_rd32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE0_HS) & ~0x00ff0000u);
+	cam_wr32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE1_HS,
+	    cam_rd32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE1_HS) & ~0x00ff0000u);
+	for (uint32_t l = 0; l < 4u; l++) {
+		uint32_t v = cam_rd32(c_mipi_rx, dphy + DPHY_RX_DATA_LANE_HS(l));
+		cam_wr32(c_mipi_rx, dphy + DPHY_RX_DATA_LANE_HS(l), (v & ~0x20ffffffu) | 0x20271702u);
+	}
+}
+
 static uint32_t
 cam_m2_csi2b_start(void)
 {
@@ -1141,85 +1326,39 @@ cam_m2_csi2b_start(void)
 	const uint32_t dphy = MIPIRX_CSI2_DPHY_OFF;
 	const uint32_t csi2 = SENINF_CSI2_BASE(SENINF_IDX_6);
 
-	/* 1. phyA_init (MT6789 hal_csirx_phyA_init) */
-	uint32_t v;
-	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_1);
-	v = (v & ~0x00070f77u) | 0x00020844u;
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_1, v);
+	cam_m2_phya_init(ana);
+	cam_m2_dphy_init(dphy);
 
-	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_2);
-	v = (v & ~0x77031f1fu) | 0x44001010u;
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_2, v);
-
-	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_3);
-	v = (v & ~0x00001f1fu) | 0x00001010u;
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_3, v);
-
-	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_4);
-	v = (v & ~0x00001f1fu) | 0x00001010u;
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_4, v);
-
-	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_5);
-	v = (v & ~0x0000ff7fu) | 0x00000077u;
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_5, v);
-
-	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_9);
-	v = (v & ~0xffff0000u) | 0x30030000u;
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_9, v);
-
-	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_SETTING_0);
-	v = (v & ~(0x3u << 16)) | (0x2u << 16);
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_SETTING_0, v);
-
-	/* 2. dphy_init (MT6789 hal_csirx_dphy_init: settle=0x27, trail=0x17, prepare=2, trail_en=1 for 600Mbps) */
-	cam_wr32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE0_HS,
-	    cam_rd32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE0_HS) & ~0x00ff0000u);
-	cam_wr32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE1_HS,
-	    cam_rd32(c_mipi_rx, dphy + DPHY_RX_CLK_LANE1_HS) & ~0x00ff0000u);
-	for (uint32_t l = 0; l < 4u; l++) {
-		v = cam_rd32(c_mipi_rx, dphy + DPHY_RX_DATA_LANE_HS(l));
-		v = (v & ~0x20ffffffu) | 0x20271702u;
-		cam_wr32(c_mipi_rx, dphy + DPHY_RX_DATA_LANE_HS(l), v);
-	}
-
-	/* 3. SENINF_6 CSI2 setting (1-lane D-PHY, VC0 DT=0x2b RAW10 -> CH0) */
+	/* SENINF_6 CSI2 setting (1-lane D-PHY, VC0 DT=0x2b RAW10 -> CH0) */
 	cam_wr32(c_seninf, csi2 + CSI2_DBG_CTRL,
 	    cam_rd32(c_seninf, csi2 + CSI2_DBG_CTRL) | (1u << 17));
 	cam_wr32(c_seninf, csi2 + CSI2_RESYNC_MERGE_CTRL,
 	    cam_rd32(c_seninf, csi2 + CSI2_RESYNC_MERGE_CTRL) | (1u << 8));
-	v = cam_rd32(c_seninf, csi2 + CSI2_OPT);
-	v = v & ~0x1u; /* CPHY_SEL=0 (D-PHY), preserve FIFO_PUSH_EN */
-	cam_wr32(c_seninf, csi2 + CSI2_OPT, v);
+	cam_wr32(c_seninf, csi2 + CSI2_OPT, cam_rd32(c_seninf, csi2 + CSI2_OPT) & ~0x1u);
 	cam_wr32(c_seninf, csi2 + CSI2_EN, 0x1u); /* 1 data lane */
 	cam_wr32(c_seninf, csi2 + CSI2_HDR_MODE_0,
 	    cam_rd32(c_seninf, csi2 + CSI2_HDR_MODE_0) & ~0x7ffu);
 	cam_wr32(c_seninf, csi2 + CSI2_S0_DI_CTRL, (0x2bu << 16) | (1u << 4) | 1u);
-	cam_wr32(c_seninf, csi2 + CSI2_CH0_CTRL, (1u << 8)); /* CH0_S0_GRP_EN */
+	cam_wr32(c_seninf, csi2 + CSI2_CH0_CTRL, (1u << 8));
 
-	/* 4. SENINF_6 ctrl + TOP_PHY_CTRL_CSI2 (2D1C split mode: CPHY_MODE=2, DPHY_EN=1) */
 	cam_wr32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_6),
 	    cam_rd32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_6)) | 0x1u);
 	cam_wr32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_6),
 	    cam_rd32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_6)) | 0x1u);
 
-	v = cam_rd32(c_seninf, SENINF_TOP_PHY_CSI2);
-	v = (v & ~0x00000003u) | 0x00000001u; /* DPHY_EN=1, CPHY_EN=0 */
-	cam_wr32(c_seninf, SENINF_TOP_PHY_CSI2, v);
+	uint32_t v = cam_rd32(c_seninf, SENINF_TOP_PHY_CSI2);
+	cam_wr32(c_seninf, SENINF_TOP_PHY_CSI2, (v & ~0x00000003u) | 0x00000001u);
 
-	/* 5. phyA_setting (2D1C D-PHY: CPHY_EN=0, CKSEL=0, L1_CKMODE_EN=1) + power on */
 	v = cam_rd32(c_mipi_rx, ana + CDPHY_RX_ANA_0);
-	v = (v & ~0x00107700u) | (1u << 13);
-	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_0, v);
+	cam_wr32(c_mipi_rx, ana + CDPHY_RX_ANA_0, (v & ~0x00107700u) | (1u << 13));
 	cam_dsb();
 	cam_m2_phya_power(ana, true);
 
-	/* 6. dphy_setting (2D1C split lane map + enable clock & data lanes) */
 	cam_wr32(c_mipi_rx, dphy + DPHY_RX_LANE_SELECT, 0x80532041u);
 	cam_wr32(c_mipi_rx, dphy + DPHY_RX_LANE_EN, 0x00000f03u);
 	cam_dsb();
 
-	/* 7. Route SENINF_6 -> SENINF_MUX1 (MIPI_SENSOR = 8) -> CAM_MUX0..12 */
-	return cam_m2_seninf_mux_route(SENINF_IDX_6, SENINF_SRC_MIPI_SENSOR);
+	return cam_m2_seninf_mux_route(SENINF_IDX_6, SENINF_SRC_MIPI_SENSOR, 0u);
 }
 
 static void
@@ -1234,6 +1373,144 @@ cam_m2_csi2b_stop(void)
 	cam_wr32(c_seninf, SENINF_MUX1_CTRL_0, 0u);
 	cam_wr32(c_mipi_rx, MIPIRX_CSI2_DPHY_OFF + DPHY_RX_LANE_EN, 0u);
 	cam_m2_phya_power(MIPIRX_CSI2B_ANA_OFF, false);
+	cam_dsb();
+}
+
+/* CSI_PORT_0 (4-lane D-PHY) -> SENINF_1 (cam1 OV20B40) */
+static uint32_t
+cam_m3_csi0_start(void)
+{
+	const uint32_t ana0 = MIPIRX_CSI0_ANA0_OFF;
+	const uint32_t ana1 = MIPIRX_CSI0_ANA1_OFF;
+	const uint32_t dphy = MIPIRX_CSI0_DPHY_OFF;
+	const uint32_t csi2 = SENINF_CSI2_BASE(SENINF_IDX_1);
+
+	cam_m2_phya_init(ana0);
+	cam_m2_phya_init(ana1);
+	cam_m2_dphy_init(dphy);
+
+	cam_wr32(c_seninf, csi2 + CSI2_DBG_CTRL,
+	    cam_rd32(c_seninf, csi2 + CSI2_DBG_CTRL) | (1u << 17));
+	cam_wr32(c_seninf, csi2 + CSI2_RESYNC_MERGE_CTRL,
+	    cam_rd32(c_seninf, csi2 + CSI2_RESYNC_MERGE_CTRL) | (1u << 8));
+	cam_wr32(c_seninf, csi2 + CSI2_OPT, cam_rd32(c_seninf, csi2 + CSI2_OPT) & ~0x1u);
+	cam_wr32(c_seninf, csi2 + CSI2_EN, 0xfu); /* 4 data lanes */
+	cam_wr32(c_seninf, csi2 + CSI2_HDR_MODE_0,
+	    cam_rd32(c_seninf, csi2 + CSI2_HDR_MODE_0) & ~0x7ffu);
+	cam_wr32(c_seninf, csi2 + CSI2_S0_DI_CTRL, (0x2bu << 16) | (1u << 4) | 1u);
+	cam_wr32(c_seninf, csi2 + CSI2_CH0_CTRL, (1u << 8));
+
+	cam_wr32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_1),
+	    cam_rd32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_1)) | 0x1u);
+	cam_wr32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_1),
+	    cam_rd32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_1)) | 0x1u);
+
+	uint32_t v = cam_rd32(c_seninf, SENINF_TOP_PHY_CSI0);
+	cam_wr32(c_seninf, SENINF_TOP_PHY_CSI0, (v & ~0x00000003u) | 0x00000001u);
+
+	/* 4D1C D-PHY phyA_setting (libcam.halsensor.so 0x5b854..0x5b948) */
+	v = cam_rd32(c_mipi_rx, ana0 + CDPHY_RX_ANA_0);
+	cam_wr32(c_mipi_rx, ana0 + CDPHY_RX_ANA_0, (v & ~0x00107700u) | 0x00004700u);
+	v = cam_rd32(c_mipi_rx, ana1 + CDPHY_RX_ANA_0);
+	cam_wr32(c_mipi_rx, ana1 + CDPHY_RX_ANA_0, (v & ~0x00107700u) | 0x00000700u);
+	cam_dsb();
+	cam_m2_phya_power(ana0, true);
+	cam_m2_phya_power(ana1, true);
+
+	/* 4D1C D-PHY lane map (libcam.halsensor.so 0x5bd34..0x5bdb8) */
+	cam_wr32(c_mipi_rx, dphy + DPHY_RX_LANE_SELECT, 0x80403102u);
+	cam_wr32(c_mipi_rx, dphy + DPHY_RX_LANE_EN, 0x00000f01u);
+	cam_dsb();
+
+	return cam_m2_seninf_mux_route(SENINF_IDX_1, SENINF_SRC_MIPI_SENSOR, 0u);
+}
+
+static void
+cam_m3_csi0_stop(void)
+{
+	const uint32_t csi2 = SENINF_CSI2_BASE(SENINF_IDX_1);
+
+	cam_wr32(c_seninf, csi2 + CSI2_EN, 0u);
+	cam_wr32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_1), 0u);
+	cam_wr32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_1), 0u);
+	cam_wr32(c_seninf, SENINF_CAM_MUX_EN, 0u);
+	cam_wr32(c_seninf, SENINF_MUX1_CTRL_0, 0u);
+	cam_wr32(c_mipi_rx, MIPIRX_CSI0_DPHY_OFF + DPHY_RX_LANE_EN, 0u);
+	cam_m2_phya_power(MIPIRX_CSI0_ANA0_OFF, false);
+	cam_m2_phya_power(MIPIRX_CSI0_ANA1_OFF, false);
+	cam_dsb();
+}
+
+/* CSI_PORT_1 (3-trio C-PHY) -> SENINF_3 (cam0 S5KHM6) */
+static uint32_t
+cam_m3_csi1_cphy_start(uint32_t pix_mode)
+{
+	const uint32_t ana0 = MIPIRX_CSI1_ANA0_OFF;
+	const uint32_t ana1 = MIPIRX_CSI1_ANA1_OFF;
+	const uint32_t cphy = MIPIRX_CSI1_CPHY_OFF;
+	const uint32_t csi2 = SENINF_CSI2_BASE(SENINF_IDX_3);
+
+	/* 1. hal_csirx_cphy_init + phyA_init */
+	cam_wr32(c_mipi_rx, cphy + CPHY_RX_DETECT_CTRL,
+	    cam_rd32(c_mipi_rx, cphy + CPHY_RX_DETECT_CTRL) | 0x10u);
+	cam_m2_phya_init(ana0);
+	cam_m2_phya_init(ana1);
+
+	/* 2. hal_csirx_seninf_csi2_setting (C-PHY 3-trio: EN=7, OPT|=1, HDR_MODE_0=0x402) */
+	cam_wr32(c_seninf, csi2 + CSI2_DBG_CTRL,
+	    cam_rd32(c_seninf, csi2 + CSI2_DBG_CTRL) | (1u << 17));
+	cam_wr32(c_seninf, csi2 + CSI2_RESYNC_MERGE_CTRL,
+	    cam_rd32(c_seninf, csi2 + CSI2_RESYNC_MERGE_CTRL) | (1u << 8));
+	cam_wr32(c_seninf, csi2 + CSI2_EN, 0x7u); /* 3 C-PHY trios */
+	cam_wr32(c_seninf, csi2 + CSI2_OPT, cam_rd32(c_seninf, csi2 + CSI2_OPT) | 0x1u); /* CPHY_SEL=1 */
+	uint32_t hdr = cam_rd32(c_seninf, csi2 + CSI2_HDR_MODE_0);
+	cam_wr32(c_seninf, csi2 + CSI2_HDR_MODE_0, (hdr & ~0x7ffu) | 0x402u);
+	cam_wr32(c_seninf, csi2 + CSI2_S0_DI_CTRL, (0x2bu << 16) | (1u << 4) | 1u);
+	cam_wr32(c_seninf, csi2 + CSI2_CH0_CTRL, (1u << 8));
+
+	/* 3. SENINF_3 ctrl + SENINF_TOP_PHY_CSI1 (CPHY_MODE=2, CPHY_EN=1, DPHY_EN=0) */
+	cam_wr32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_3),
+	    cam_rd32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_3)) | 0x1u);
+	cam_wr32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_3),
+	    cam_rd32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_3)) | 0x1u);
+
+	uint32_t v = cam_rd32(c_seninf, SENINF_TOP_PHY_CSI1);
+	cam_wr32(c_seninf, SENINF_TOP_PHY_CSI1, (v & ~0x00000303u) | 0x00000202u);
+
+	/* 4. hal_csirx_phyA_setting C-PHY branch (0x5b770..0x5b844) + power on */
+	const uint32_t anas[2] = { ana0, ana1 };
+	for (unsigned k = 0; k < 2u; k++) {
+		uint32_t a = anas[k];
+		v = cam_rd32(c_mipi_rx, a + CDPHY_RX_ANA_0);
+		cam_wr32(c_mipi_rx, a + CDPHY_RX_ANA_0, v | 0x00100000u); /* CPHY_EN=1 */
+		v = cam_rd32(c_mipi_rx, a + CDPHY_RX_ANA_5);
+		cam_wr32(c_mipi_rx, a + CDPHY_RX_ANA_5, (v & ~0x0000ff7fu) | 0x00000357u);
+	}
+	cam_dsb();
+	cam_m2_phya_power(ana0, true);
+	cam_m2_phya_power(ana1, true);
+
+	/* 5. hal_csirx_cphy_setting (0x5bf94..0x5bfc0: enable TRIO0..2, disable TRIO3) */
+	v = cam_rd32(c_mipi_rx, cphy + CPHY_RX_CTRL);
+	cam_wr32(c_mipi_rx, cphy + CPHY_RX_CTRL, (v & ~0x8u) | 0x7u);
+	cam_dsb();
+
+	return cam_m2_seninf_mux_route(SENINF_IDX_3, SENINF_SRC_MIPI_SENSOR, pix_mode);
+}
+
+static void
+cam_m3_csi1_cphy_stop(void)
+{
+	const uint32_t csi2 = SENINF_CSI2_BASE(SENINF_IDX_3);
+
+	cam_wr32(c_seninf, csi2 + CSI2_EN, 0u);
+	cam_wr32(c_seninf, SENINF_CSI2_CTRL_OFF(SENINF_IDX_3), 0u);
+	cam_wr32(c_seninf, SENINF_CTRL_OFF(SENINF_IDX_3), 0u);
+	cam_wr32(c_seninf, SENINF_CAM_MUX_EN, 0u);
+	cam_wr32(c_seninf, SENINF_MUX1_CTRL_0, 0u);
+	cam_wr32(c_mipi_rx, MIPIRX_CSI1_CPHY_OFF + CPHY_RX_CTRL, 0u);
+	cam_m2_phya_power(MIPIRX_CSI1_ANA0_OFF, false);
+	cam_m2_phya_power(MIPIRX_CSI1_ANA1_OFF, false);
 	cam_dsb();
 }
 
@@ -1253,7 +1530,7 @@ cam_m2_camsv2_reset(void)
 
 static void
 cam_m2_camsv2_start(uint32_t width, uint32_t height, uint32_t stride,
-    uint32_t pa_base, uint32_t slot_stride, uint32_t hdr_off0, uint32_t hdr_off1, bool start_vf)
+    uint32_t pa_base, uint32_t hdr_off0, uint32_t pix_mode, bool start_vf)
 {
 	cam_m2_camsv2_reset();
 
@@ -1262,23 +1539,25 @@ cam_m2_camsv2_start(uint32_t width, uint32_t height, uint32_t stride,
 	cam_wr32(c_camsv2, CAMSV_DCIF_SET, cam_rd32(c_camsv2, CAMSV_DCIF_SET) & ~0x80u);
 	cam_wr32(c_camsv2, CAMSV_FMT_SEL, 1u); /* SV_TG_FMT_RAW10 */
 	cam_wr32(c_camsv2, CAMSV_INT_EN, CAMSV_INT_ENABLE_VAL);
-	cam_wr32(c_camsv2, CAMSV_PAK, 0x09u); /* RAW10 packed (0x08=8b, 0x09=10b, 0x0a=12b) */
+	cam_wr32(c_camsv2, CAMSV_PAK, (pix_mode == 1u) ? 0x29u : 0x09u); /* RAW10 packed: 0x09=1-pix, 0x29=2-pix (PAK_DBL_MODE) */
 	cam_wr32(c_camsv2, CAMSV_PAK_CON, 0x000e0000u);
 	cam_wr32(c_camsv2, CAMSV_DMA_RSV1, cam_rd32(c_camsv2, CAMSV_DMA_RSV1) & 0x7fffffffu);
 	cam_wr32(c_camsv2, CAMSV_DMA_RSV6, 0xffffffffu);
 	cam_wr32(c_camsv2, CAMSV_DMA_SPECIAL_EN, cam_rd32(c_camsv2, CAMSV_DMA_SPECIAL_EN) | 0x61000000u);
 
-	cam_wr32(c_camsv2, CAMSV_TG_SEN_MODE, 0x00010000u);
+	uint32_t tg_mode_base = (pix_mode == 1u) ? 0x00010002u : 0x00010000u; /* bit1 = 2-pix DBL_DATA_BUS */
+	uint32_t bus_sz_bits  = (pix_mode == 1u) ? 0x08030000u : 0x08010000u; /* BusSizeCal: 1-pix=1, 2-pix=3 */
+
+	cam_wr32(c_camsv2, CAMSV_TG_SEN_MODE, tg_mode_base);
 	cam_wr32(c_camsv2, CAMSV_TG_SUB_PERIOD, 0u);
 	cam_wr32(c_camsv2, CAMSV_TG_VF_CON, 0u);
 	cam_wr32(c_camsv2, CAMSV_TG_SEN_GRAB_PXL, width << 16);
 	cam_wr32(c_camsv2, CAMSV_TG_SEN_GRAB_LIN, height << 16);
 
-	/* DMA IMGO config: BusSizeCal for 1-pix RAW = 0x1 -> 0x08010000 */
 	cam_wr32(c_camsv2, CAMSV_IMGO_OFST_ADDR, 0u);
 	cam_wr32(c_camsv2, CAMSV_IMGO_XSIZE, stride - 1u);
 	cam_wr32(c_camsv2, CAMSV_IMGO_YSIZE, height - 1u);
-	cam_wr32(c_camsv2, CAMSV_IMGO_STRIDE, stride | 0x08010000u);
+	cam_wr32(c_camsv2, CAMSV_IMGO_STRIDE, stride | bus_sz_bits);
 	cam_wr32(c_camsv2, CAMSV_IMGO_CON, 0x80000080u);
 	cam_wr32(c_camsv2, CAMSV_IMGO_CON2, 0x00400030u);
 	cam_wr32(c_camsv2, CAMSV_IMGO_CON3, 0x00200010u);
@@ -1288,27 +1567,47 @@ cam_m2_camsv2_start(uint32_t width, uint32_t height, uint32_t stride,
 	cam_wr32(c_camsv2, CAMSV_FBC_IMGO_CTL1, 0x00008c00u);
 	cam_dsb();
 
-	/* Enqueue 2 buffers (slot 0 and slot 1) before VF start */
-	uint32_t hdr_offs[2] = { hdr_off0, hdr_off1 };
-	for (uint32_t k = 0; k < 2u; k++) {
-		cam_wr32(c_camsv2, CAMSV_IMGO_BASE_ADDR, pa_base + k * slot_stride);
-		cam_wr32(c_camsv2, CAMSV_IMGO_FH_BASE_ADDR, pa_base + hdr_offs[k]);
-		cam_dsb();
-		cam_wr32(c_camsv2, CAMSV_FBC_CNT_SET, cam_rd32(c_camsv2, CAMSV_FBC_CNT_SET) | 1u);
-		cam_dsb();
-		delay(50);
-	}
+	/* Enqueue initial slot 0 before VF start */
+	cam_wr32(c_camsv2, CAMSV_IMGO_BASE_ADDR, pa_base);
+	cam_wr32(c_camsv2, CAMSV_IMGO_FH_BASE_ADDR, pa_base + hdr_off0);
+	cam_dsb();
+	cam_wr32(c_camsv2, CAMSV_FBC_CNT_SET, cam_rd32(c_camsv2, CAMSV_FBC_CNT_SET) | 1u);
+	cam_dsb();
+	delay(50);
 
 	cam_wr32(c_camsv2, CAMSV_CLK_EN, 0x00008005u);
 	uint32_t mod = cam_rd32(c_camsv2, CAMSV_MODULE_EN) | (1u << 4);
 	cam_wr32(c_camsv2, CAMSV_MODULE_EN, mod & ~(1u << 30));
 	cam_wr32(c_camsv2, CAMSV_MODULE_EN, mod | (1u << 30));
-	cam_wr32(c_camsv2, CAMSV_TG_SEN_MODE, 0x00010001u);
+	cam_wr32(c_camsv2, CAMSV_TG_SEN_MODE, tg_mode_base | 1u);
 	cam_dsb();
 	if (start_vf) {
 		cam_wr32(c_camsv2, CAMSV_TG_VF_CON, 1u);
 		cam_dsb();
 	}
+}
+
+static void
+cam_m2_camsv2_enqueue(uint32_t pa_base, uint32_t slot, uint32_t slot_stride, uint32_t hdr_base)
+{
+	uint32_t mod = cam_rd32(c_camsv2, CAMSV_MODULE_EN);
+	/*
+	 * MT6789 CAMSV2 double-buffers IMGO_BASE_ADDR when DB_EN (bit 30) is 1,
+	 * latching shadow -> active at PASS1_DON. Because we enqueue after
+	 * PASS1_DON while FBC_CNT == 0 (DMA idle), briefly clearing DB_EN forces
+	 * the new slot address directly into the active DMA register before
+	 * re-arming DB_EN and triggering FBC_CNT_SET, eliminating 1-frame-late
+	 * overwrites of cam_m2_best_slot (vertical DMA tearing).
+	 */
+	cam_wr32(c_camsv2, CAMSV_MODULE_EN, mod & ~(1u << 30));
+	cam_dsb();
+	cam_wr32(c_camsv2, CAMSV_IMGO_BASE_ADDR, pa_base + slot * slot_stride);
+	cam_wr32(c_camsv2, CAMSV_IMGO_FH_BASE_ADDR, pa_base + hdr_base + slot * 0x1000u);
+	cam_dsb();
+	cam_wr32(c_camsv2, CAMSV_MODULE_EN, mod | (1u << 30));
+	cam_dsb();
+	cam_wr32(c_camsv2, CAMSV_FBC_CNT_SET, 1u);
+	cam_dsb();
 }
 
 static void
@@ -1324,135 +1623,486 @@ cam_m2_camsv2_stop(void)
 	cam_dsb();
 }
 
-static void
-cam_m2_run(bool live_sc202v)
+/* ---- M3 multi-sensor geometry, AE/AG, and unified HW session bring-up/teardown ---- */
+struct cam_m3_spec {
+	const char *label;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t bayer;     /* 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR */
+	uint32_t pix_mode;  /* 0=1-pix, 1=2-pix */
+	uint32_t seninf_idx;
+	int slot_idx;       /* -1=TM, 0=S5KHM6, 1=OV20B40, 3=SC202V */
+	uint32_t vts_max;
+};
+
+static bool
+cam_m3_get_spec(uint32_t mode, struct cam_m3_spec *out)
 {
-	if (!c_spm || !c_camsys || !c_larb13 || !c_smi_sub0 || !c_seninf || !c_camsv2 ||
-	    (live_sc202v && !c_mipi_rx)) {
-		cam_say("M2: missing MMIO mapping");
-		snprintf(cam_m2_summary, sizeof(cam_m2_summary), "map-error");
-		return;
+	switch (mode) {
+	case CAM_MODE_OV20B40_720P:
+		*out = (struct cam_m3_spec){ "ov20b40-720p", 1280u, 720u, 1600u, 3u, 0u, SENINF_IDX_1, 1, 825u };
+		return true;
+	case CAM_MODE_TEST_MODEL:
+		*out = (struct cam_m3_spec){ "tm", 640u, 480u, 800u, 0u, 0u, SENINF_IDX_1, -1, 0u };
+		return true;
+	case CAM_MODE_SC202V_MACRO:
+		*out = (struct cam_m3_spec){ "sc202v", 1600u, 1200u, 2000u, 3u, 0u, SENINF_IDX_6, 3, 2400u };
+		return true;
+	case CAM_MODE_S5KHM6_1080P:
+		*out = (struct cam_m3_spec){ "s5khm6-1080p", 1920u, 1080u, 2400u, 2u, 1u, SENINF_IDX_3, 0, 6200u };
+		return true;
+	case CAM_MODE_OV20B40_5MP:
+		*out = (struct cam_m3_spec){ "ov20b40-5mp", 2592u, 1944u, 3240u, 3u, 0u, SENINF_IDX_1, 1, 3320u };
+		return true;
+	case CAM_MODE_S5KHM6_12MP:
+		*out = (struct cam_m3_spec){ "s5khm6-12mp", 4000u, 3000u, 5000u, 2u, 1u, SENINF_IDX_3, 0, 3860u };
+		return true;
+	default:
+		return false;
 	}
+}
 
-	uint32_t w = live_sc202v ? CAM_M2B_WIDTH : CAM_M2A_WIDTH;
-	uint32_t h = live_sc202v ? CAM_M2B_HEIGHT : CAM_M2A_HEIGHT;
-	uint32_t stride = live_sc202v ? CAM_M2B_STRIDE : CAM_M2A_STRIDE;
-	uint32_t fbytes = stride * h;
-	uint32_t sstride = (uint32_t)round_page(fbytes);
-	uint32_t hdr0 = 2u * sstride;
-	uint32_t hdr1 = hdr0 + 0x2000u;
-	uint32_t total_bytes = hdr0 + 0x4000u;
-	uint32_t max_bytes = 2u * (uint32_t)round_page(CAM_M2B_STRIDE * CAM_M2B_HEIGHT) + 0x4000u;
-
-	if (cam_m2_dma_va == 0) {
+static bool
+cam_m3_ensure_dma(uint32_t need_bytes)
+{
+	if (cam_m2_dma_va != 0) {
+		return cam_m2_dma_bytes >= need_bytes;
+	}
+	uint32_t sizes[2] = { CAM_M3_DMA_PREF_BYTES, CAM_M3_DMA_MIN_BYTES };
+	for (unsigned i = 0; i < 2u; i++) {
+		uint32_t sz = sizes[i];
+		if (sz < need_bytes) {
+			sz = (uint32_t)round_page(need_bytes);
+		}
 		vm_offset_t va = 0;
-		kern_return_t kr = kmem_alloc_contig(kernel_map, &va, max_bytes, PAGE_MASK,
+		kern_return_t kr = kmem_alloc_contig(kernel_map, &va, sz, PAGE_MASK,
 		    (0xffffffffULL / PAGE_SIZE), 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
-		if (kr != KERN_SUCCESS || va == 0) {
-			cam_say("M2: kmem_alloc_contig(%#x) failed (%d)", max_bytes, kr);
-			snprintf(cam_m2_summary, sizeof(cam_m2_summary), "alloc-error(%d)", kr);
-			return;
+		if (kr == KERN_SUCCESS && va != 0) {
+			uint64_t pa = kvtophys(va);
+			if (pa != 0 && pa + sz <= 0x100000000ULL) {
+				cam_m2_dma_va = va;
+				cam_m2_dma_pa = pa;
+				cam_m2_dma_bytes = sz;
+				return true;
+			}
+#ifndef HAKIOS_MMIO_TEST
+			kmem_free(kernel_map, va, sz);
+#endif
 		}
-		uint64_t pa = kvtophys(va);
-		if (pa == 0 || pa + max_bytes > 0x100000000ULL) {
-			cam_say("M2: DMA PA out of 32-bit range (%#llx)", (unsigned long long)pa);
-			snprintf(cam_m2_summary, sizeof(cam_m2_summary), "pa-range(%#llx)", (unsigned long long)pa);
-			return;
+	}
+	return false;
+}
+
+static uint64_t
+cam_now_ns(void)
+{
+#ifdef HAKIOS_MMIO_TEST
+	return 0ULL;
+#else
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+#endif
+}
+
+/* ---- MT6789 PMIC Wrapper (MT6366/MT6358 LDO_VIO28_CON0 @ 0x1ad8) for cam0 VCM AF ---- */
+#define CAM_PWRAP89_WACS2_CMD    0x880u
+#define CAM_PWRAP89_WACS2_WDATA  0x884u
+#define CAM_PWRAP89_WACS2_RDATA  0x894u
+#define CAM_PWRAP89_WACS2_VLDCLR 0x8a4u
+#define CAM_PWRAP89_WACS2_STATUS 0x8a8u
+#define CAM_PWRAP89_FSM(r)       (((r) >> 1) & 7u)
+#define CAM_MT6358_LDO_VIO28_CON0 0x1ad8u
+
+#ifdef HAKIOS_MMIO_TEST
+static inline void cam_pwrap_lock(void) {}
+static inline void cam_pwrap_unlock(void) {}
+#else
+extern void mtk_pwrap_lock(void);
+extern void mtk_pwrap_unlock(void);
+static inline void cam_pwrap_lock(void) { mtk_pwrap_lock(); }
+static inline void cam_pwrap_unlock(void) { mtk_pwrap_unlock(); }
+#endif
+
+static bool
+cam_pwrap89_wait(uint32_t state)
+{
+	if (!c_pwrap) return false;
+	for (uint32_t spin = 0; spin < 200000u; spin++) {
+		if (CAM_PWRAP89_FSM(cam_rd32(c_pwrap, CAM_PWRAP89_WACS2_STATUS)) == state) {
+			return true;
 		}
-		cam_m2_dma_va = va;
-		cam_m2_dma_pa = pa;
-		cam_m2_dma_bytes = max_bytes;
+	}
+	return false;
+}
+
+static bool
+cam_pmic_read(uint32_t reg, uint16_t *val)
+{
+	bool ok = false;
+	if (!c_pwrap) return false;
+	cam_pwrap_lock();
+	if (cam_pwrap89_wait(0u)) {
+		cam_wr32(c_pwrap, CAM_PWRAP89_WACS2_CMD, reg);
+		if (cam_pwrap89_wait(6u)) {
+			*val = (uint16_t)cam_rd32(c_pwrap, CAM_PWRAP89_WACS2_RDATA);
+			cam_wr32(c_pwrap, CAM_PWRAP89_WACS2_VLDCLR, 1u);
+			ok = true;
+		}
+	}
+	cam_pwrap_unlock();
+	return ok;
+}
+
+static bool
+cam_pmic_write(uint32_t reg, uint16_t val)
+{
+	bool ok = false;
+	if (!c_pwrap) return false;
+	cam_pwrap_lock();
+	if (cam_pwrap89_wait(0u)) {
+		cam_wr32(c_pwrap, CAM_PWRAP89_WACS2_WDATA, val & 0xffffu);
+		cam_wr32(c_pwrap, CAM_PWRAP89_WACS2_CMD, (1u << 29) | reg);
+		ok = cam_pwrap89_wait(0u);
+	}
+	cam_pwrap_unlock();
+	return ok;
+}
+
+static void
+cam_vio28_power(bool on, uint16_t *saved_con0, bool *did_enable)
+{
+	if (!c_pwrap) return;
+	if (on) {
+		uint16_t cur = 0;
+		if (cam_pmic_read(CAM_MT6358_LDO_VIO28_CON0, &cur)) {
+			*saved_con0 = cur;
+			if ((cur & 1u) == 0u) {
+				if (cam_pmic_write(CAM_MT6358_LDO_VIO28_CON0, (uint16_t)(cur | 1u))) {
+					*did_enable = true;
+					delay(5000);
+				}
+			}
+		}
+	} else if (*did_enable) {
+		(void)cam_pmic_write(CAM_MT6358_LDO_VIO28_CON0, *saved_con0);
+		*did_enable = false;
+	}
+}
+
+/* ---- S5KHM6 VCM Autofocus Actuator (GT9764AF / GT9764BASAF / PD9302AAF on i2c2 @ 0x0c) ---- */
+#define CAM_VCM_I2C_ADDR7       0x0cu
+
+static bool
+cam_m3_vcm_move(uint32_t pos)
+{
+	if (pos > 1023u) pos = 1023u;
+	uint8_t cmd[3] = { 0x03u, (uint8_t)((pos >> 8) & 0x03u), (uint8_t)(pos & 0xffu) };
+	return cam_i2c_write_bytes(CAM_BUS_I2C2, cam_m3_vcm_addr7, cmd, 3u);
+}
+
+static bool
+cam_m3_vcm_init(uint32_t init_pos)
+{
+	/* Stock mainaf.ko GT9764AF init sequence (.rodata+0x7956): 02 01, 02 00, delay, 02 02, 06 40, 07 07 */
+	const uint8_t pd[2]   = { 0x02u, 0x01u };
+	const uint8_t on[2]   = { 0x02u, 0x00u };
+	const uint8_t ring[2] = { 0x02u, 0x02u };
+	const uint8_t sac[2]  = { 0x06u, 0x40u };
+	const uint8_t freq[2] = { 0x07u, 0x07u };
+
+	cam_m3_vcm_addr7 = CAM_VCM_I2C_ADDR7;
+	if (!cam_i2c_write_bytes(CAM_BUS_I2C2, cam_m3_vcm_addr7, pd, 2u)) {
+		/* Fallback check on 0x18 in case variant responds there */
+		if (cam_i2c_write_bytes(CAM_BUS_I2C2, 0x18u, pd, 2u)) {
+			cam_m3_vcm_addr7 = 0x18u;
+		} else {
+			return false;
+		}
+	}
+	delay(2000);
+	(void)cam_i2c_write_bytes(CAM_BUS_I2C2, cam_m3_vcm_addr7, on, 2u);
+	delay(2000);
+	(void)cam_i2c_write_bytes(CAM_BUS_I2C2, cam_m3_vcm_addr7, ring, 2u);
+	(void)cam_i2c_write_bytes(CAM_BUS_I2C2, cam_m3_vcm_addr7, sac, 2u);
+	(void)cam_i2c_write_bytes(CAM_BUS_I2C2, cam_m3_vcm_addr7, freq, 2u);
+	return cam_m3_vcm_move(init_pos);
+}
+
+static void
+cam_m3_vcm_off(void)
+{
+	const uint8_t pd[2] = { 0x02u, 0x01u };
+	(void)cam_m3_vcm_move(0u);
+	delay(2000);
+	(void)cam_i2c_write_bytes(CAM_BUS_I2C2, cam_m3_vcm_addr7, pd, 2u);
+}
+
+static void
+cam_m3_apply_ae(uint32_t mode, const struct cam_m3_spec *sp, uint8_t addr7)
+{
+	uint32_t exp = cam_m2_exposure;
+	if (exp < 16u) exp = 16u;
+	if (sp->vts_max > 0u && exp > sp->vts_max) exp = sp->vts_max;
+	uint32_t gain = cam_m2_gain & 0x0fu;
+
+	if (mode == CAM_MODE_SC202V_MACRO) {
+		(void)cam_i2c_write8(CAM_BUS_I2C8, addr7, 0x3e00u, (uint8_t)((exp >> 12) & 0x0fu));
+		(void)cam_i2c_write8(CAM_BUS_I2C8, addr7, 0x3e01u, (uint8_t)((exp >> 4) & 0xffu));
+		(void)cam_i2c_write8(CAM_BUS_I2C8, addr7, 0x3e02u, (uint8_t)((exp << 4) & 0xf0u));
+		(void)cam_i2c_write8(CAM_BUS_I2C8, addr7, 0x3e09u, (uint8_t)gain);
+	} else if (mode == CAM_MODE_OV20B40_720P || mode == CAM_MODE_OV20B40_5MP) {
+		uint32_t ov_gain = (gain + 1u) * 0x100u;
+		if (ov_gain > 0x0f80u) ov_gain = 0x0f80u;
+		(void)cam_i2c_write8(CAM_BUS_I2C4, addr7, 0x3500u, (uint8_t)((exp >> 16) & 0xffu));
+		(void)cam_i2c_write8(CAM_BUS_I2C4, addr7, 0x3501u, (uint8_t)((exp >> 8) & 0xffu));
+		(void)cam_i2c_write8(CAM_BUS_I2C4, addr7, 0x3502u, (uint8_t)(exp & 0xffu));
+		(void)cam_i2c_write8(CAM_BUS_I2C4, addr7, 0x3508u, (uint8_t)((ov_gain >> 8) & 0x1fu));
+		(void)cam_i2c_write8(CAM_BUS_I2C4, addr7, 0x3509u, (uint8_t)(ov_gain & 0xffu));
+	} else if (mode == CAM_MODE_S5KHM6_1080P || mode == CAM_MODE_S5KHM6_12MP) {
+		/* Dynamic VTS (0x0340) allows up to 33 ms / 30 FPS exposure for bright indoor scenes */
+		uint32_t base_vts = (mode == CAM_MODE_S5KHM6_1080P) ? 0x0620u : 0x0f2au;
+		uint32_t vts = (exp + 24u > base_vts) ? (exp + 24u) : base_vts;
+		uint16_t hm6_gain = (uint16_t)((gain + 1u) * 0x20u);
+		if (hm6_gain > 0x0200u) hm6_gain = 0x0200u;
+		uint16_t dgain = (gain > 11u) ? (uint16_t)(0x0100u + (gain - 11u) * 0x80u) : 0x0100u;
+		(void)cam_i2c_write16(CAM_BUS_I2C2, addr7, 0xfcfcu, 0x4000u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, addr7, 0x0702u, 0x0000u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, addr7, 0x0704u, 0x0000u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, addr7, 0x0340u, (uint16_t)vts);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, addr7, 0x0202u, (uint16_t)exp);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, addr7, 0x0204u, hm6_gain);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, addr7, 0x020eu, dgain);
+	}
+}
+
+struct cam_m3_session {
+	uint32_t mode;
+	struct cam_m3_spec sp;
+	struct cam_m2_clk_save clk_sv;
+	int pd_rc;
+	uint8_t sensor_addr;
+	uint32_t fbytes;
+	uint32_t sstride;
+	uint32_t num_slots;
+	uint32_t hdr_base;
+	uint32_t total_bytes;
+	uint32_t m1_ctl1_rst;
+	uint32_t i2c_ok;
+	uint32_t i2c_fail;
+	uint16_t vio28_saved;
+	bool vio28_enabled;
+};
+
+static bool
+cam_m3_session_start(uint32_t mode, struct cam_m3_session *ses)
+{
+	memset(ses, 0, sizeof(*ses));
+	ses->mode = mode;
+	if (!cam_m3_get_spec(mode, &ses->sp)) {
+		return false;
+	}
+	if (!c_spm || !c_camsys || !c_larb13 || !c_smi_sub0 || !c_seninf || !c_camsv2 ||
+	    (ses->sp.slot_idx >= 0 && !c_mipi_rx)) {
+		cam_say("M3: missing MMIO mapping");
+		snprintf(cam_m2_summary, sizeof(cam_m2_summary), "map-error");
+		return false;
 	}
 
-	cam_m2_width = w;
-	cam_m2_height = h;
-	cam_m2_stride = stride;
-	cam_m2_frame_bytes = fbytes;
-	cam_m2_slot_stride = sstride;
-	cam_m2_bayer = live_sc202v ? 3u : 0u; /* SC202V mirror/flip = BGGR (3); TM = RGGB (0) */
+	ses->fbytes = ses->sp.stride * ses->sp.height;
+	ses->sstride = (uint32_t)round_page(ses->fbytes);
+	if (!cam_m3_ensure_dma(ses->sstride + 0x4000u)) {
+		cam_say("M3: DMA alloc failed (need %#x)", ses->sstride + 0x4000u);
+		snprintf(cam_m2_summary, sizeof(cam_m2_summary), "alloc-error");
+		return false;
+	}
 
-	memset((void *)cam_m2_dma_va, CAM_M2_POISON, 2u * sstride);
-	memset((void *)(cam_m2_dma_va + hdr0), 0, 0x4000u);
-	cam_cache_flush_inval(cam_m2_dma_va, total_bytes);
+	uint32_t avail_slots = (cam_m2_dma_bytes - 0x4000u) / ses->sstride;
+	ses->num_slots = (avail_slots >= 4u) ? 4u : (avail_slots >= 3u ? 3u : (avail_slots >= 2u ? 2u : 1u));
+	ses->hdr_base = ses->num_slots * ses->sstride;
+	ses->total_bytes = ses->hdr_base + 0x4000u;
 
-	cam_say("M2-%s: start %ux%u RAW10 pa=%#llx bytes=%u",
-	    live_sc202v ? "B(sc202v)" : "A(tm)", w, h, (unsigned long long)cam_m2_dma_pa, fbytes);
+	cam_m2_width = ses->sp.width;
+	cam_m2_height = ses->sp.height;
+	cam_m2_stride = ses->sp.stride;
+	cam_m2_frame_bytes = ses->fbytes;
+	cam_m2_slot_stride = ses->sstride;
+	cam_m2_bayer = ses->sp.bayer;
 
-	struct cam_m2_clk_save clk_sv;
-	cam_m2_topclks_on(&clk_sv);
+	memset((void *)cam_m2_dma_va, CAM_M2_POISON, ses->hdr_base);
+	memset((void *)(cam_m2_dma_va + ses->hdr_base), 0, 0x4000u);
+	cam_cache_flush_inval(cam_m2_dma_va, ses->total_bytes);
 
-	int pd_rc = cam_m2_spm_on();
-	if (pd_rc == 0) {
-		cam_m2_topclks_restore(&clk_sv);
+	cam_say("M3(%s): start %ux%u RAW10 slots=%u pa=%#llx",
+	    ses->sp.label, ses->sp.width, ses->sp.height, ses->num_slots, (unsigned long long)cam_m2_dma_pa);
+
+	cam_m2_topclks_on(&ses->clk_sv);
+	ses->pd_rc = cam_m2_spm_on();
+	if (ses->pd_rc == 0) {
+		cam_m2_topclks_restore(&ses->clk_sv);
 		snprintf(cam_m2_summary, sizeof(cam_m2_summary), "spm-fail");
-		return;
+		return false;
 	}
 
 	cam_wr32(c_camsys, CAMSYS_CG_CLR, CAMSYS_M2_GATES);
 	cam_dsb();
 	delay(50);
-
 	cam_m2_smi_init();
 
-	uint32_t m1_ctl1_rst = 0u;
-	uint32_t i2c_ok = 0u, i2c_fail = 0u;
-	uint8_t sc_addr = cam_results[3].found ? cam_results[3].addr7 : 0x36u;
-
-	if (live_sc202v) {
-		cam_say("M2-B: configuring MIPI_RX CSI2B + SENINF_6 + CAMSV2");
-		m1_ctl1_rst = cam_m2_csi2b_start();
-		cam_m2_camsv2_start(w, h, stride, (uint32_t)cam_m2_dma_pa, sstride, hdr0, hdr1, false);
-
-		cam_say("M2-B: powering on cam3 SC202V @ %#02x & writing %u regs",
-		    sc_addr, (unsigned)(sizeof(sc202v_init_1600x1200) / sizeof(sc202v_init_1600x1200[0])));
-		cam_slot_power_on(&cam_slots[3]);
-		if (cam_i2c_write8(CAM_BUS_I2C8, sc_addr, 0x0103u, 0x01u)) {
-			i2c_ok++;
-		} else {
-			i2c_fail++;
-		}
-		delay(10000);
-		for (unsigned i = 0; i < sizeof(sc202v_init_1600x1200) / sizeof(sc202v_init_1600x1200[0]); i++) {
-			if (cam_i2c_write8(CAM_BUS_I2C8, sc_addr,
-			    sc202v_init_1600x1200[i].reg, sc202v_init_1600x1200[i].val)) {
-				i2c_ok++;
-			} else {
-				i2c_fail++;
-			}
-		}
-		/* Apply tunable exposure & analog gain */
-		uint32_t exp_hl = cam_m2_exposure;
-		if (exp_hl < 16u) exp_hl = 16u;
-		if (exp_hl > 2400u) exp_hl = 2400u;
-		uint32_t gain = cam_m2_gain & 0x0fu;
-		(void)cam_i2c_write8(CAM_BUS_I2C8, sc_addr, 0x3e00u, (uint8_t)((exp_hl >> 12) & 0x0fu));
-		(void)cam_i2c_write8(CAM_BUS_I2C8, sc_addr, 0x3e01u, (uint8_t)((exp_hl >> 4) & 0xffu));
-		(void)cam_i2c_write8(CAM_BUS_I2C8, sc_addr, 0x3e02u, (uint8_t)((exp_hl << 4) & 0xf0u));
-		(void)cam_i2c_write8(CAM_BUS_I2C8, sc_addr, 0x3e09u, (uint8_t)gain);
-		/* Stream ON */
-		if (cam_i2c_write8(CAM_BUS_I2C8, sc_addr, 0x0100u, 0x01u)) {
-			i2c_ok++;
-		} else {
-			i2c_fail++;
-		}
-		cam_say("M2-B: SC202V stream ON (i2c ok=%u fail=%u exp=%#x gain=%u)", i2c_ok, i2c_fail, exp_hl, gain);
-#ifndef HAKIOS_MMIO_TEST
-		/* Skip ~4 warmup frames (~150 ms @ 30fps) so sensor rolling shutter & exposure settle */
-		delay_for_interval(150, NSEC_PER_MSEC);
-#endif
-		/* Clear latched interrupts and arm VF capture on the next SOF */
-		(void)cam_rd32(c_camsv2, CAMSV_INT_STATUS);
-		cam_wr32(c_camsv2, CAMSV_TG_VF_CON, 1u);
-		cam_dsb();
-	} else {
-		m1_ctl1_rst = cam_m2_seninf_tm_start(w, h);
-		cam_m2_camsv2_start(w, h, stride, (uint32_t)cam_m2_dma_pa, sstride, hdr0, hdr1, true);
+	if (mode == CAM_MODE_TEST_MODEL) {
+		ses->m1_ctl1_rst = cam_m2_seninf_tm_start(ses->sp.width, ses->sp.height);
+		cam_m2_camsv2_start(ses->sp.width, ses->sp.height, ses->sp.stride,
+		    (uint32_t)cam_m2_dma_pa, ses->hdr_base, 0u, true);
+		return true;
 	}
 
-	/* Poll up to 800 ms (live sensor needs ~2-3 frame times = ~100 ms to settle) */
-	uint32_t poll_ms = live_sc202v ? 800u : 500u;
+	if (mode == CAM_MODE_SC202V_MACRO) {
+		ses->sensor_addr = cam_results[3].found ? cam_results[3].addr7 : 0x36u;
+		ses->m1_ctl1_rst = cam_m2_csi2b_start();
+		cam_m2_camsv2_start(ses->sp.width, ses->sp.height, ses->sp.stride,
+		    (uint32_t)cam_m2_dma_pa, ses->hdr_base, 0u, false);
+
+		cam_slot_power_on(&cam_slots[3]);
+		if (cam_i2c_write8(CAM_BUS_I2C8, ses->sensor_addr, 0x0103u, 0x01u)) ses->i2c_ok++; else ses->i2c_fail++;
+		delay(10000);
+		cam_i2c_write8_table(CAM_BUS_I2C8, ses->sensor_addr, sc202v_init_1600x1200,
+		    sizeof(sc202v_init_1600x1200) / sizeof(sc202v_init_1600x1200[0]),
+		    &ses->i2c_ok, &ses->i2c_fail);
+		cam_m3_apply_ae(mode, &ses->sp, ses->sensor_addr);
+		if (cam_i2c_write8(CAM_BUS_I2C8, ses->sensor_addr, 0x0100u, 0x01u)) ses->i2c_ok++; else ses->i2c_fail++;
+	} else if (mode == CAM_MODE_OV20B40_720P || mode == CAM_MODE_OV20B40_5MP) {
+		ses->sensor_addr = cam_results[1].found ? cam_results[1].addr7 : 0x10u;
+		ses->m1_ctl1_rst = cam_m3_csi0_start();
+		cam_m2_camsv2_start(ses->sp.width, ses->sp.height, ses->sp.stride,
+		    (uint32_t)cam_m2_dma_pa, ses->hdr_base, 0u, false);
+
+		cam_slot_power_on(&cam_slots[1]);
+		cam_i2c_set_fast(CAM_BUS_I2C4, true);
+		cam_i2c_write8_table(CAM_BUS_I2C4, ses->sensor_addr, ov20b40_init_regs,
+		    sizeof(ov20b40_init_regs) / sizeof(ov20b40_init_regs[0]),
+		    &ses->i2c_ok, &ses->i2c_fail);
+		delay(5000);
+		if (mode == CAM_MODE_OV20B40_720P) {
+			cam_i2c_write8_table(CAM_BUS_I2C4, ses->sensor_addr, ov20b40_1280x720_regs,
+			    sizeof(ov20b40_1280x720_regs) / sizeof(ov20b40_1280x720_regs[0]),
+			    &ses->i2c_ok, &ses->i2c_fail);
+		} else {
+			cam_i2c_write8_table(CAM_BUS_I2C4, ses->sensor_addr, ov20b40_2592x1944_regs,
+			    sizeof(ov20b40_2592x1944_regs) / sizeof(ov20b40_2592x1944_regs[0]),
+			    &ses->i2c_ok, &ses->i2c_fail);
+		}
+		cam_m3_apply_ae(mode, &ses->sp, ses->sensor_addr);
+		if (cam_i2c_write8(CAM_BUS_I2C4, ses->sensor_addr, 0x0100u, 0x01u)) ses->i2c_ok++; else ses->i2c_fail++;
+		cam_i2c_set_fast(CAM_BUS_I2C4, false);
+	} else if (mode == CAM_MODE_S5KHM6_1080P || mode == CAM_MODE_S5KHM6_12MP) {
+		ses->sensor_addr = cam_results[0].found ? cam_results[0].addr7 : 0x10u;
+		ses->m1_ctl1_rst = cam_m3_csi1_cphy_start(ses->sp.pix_mode);
+		cam_m2_camsv2_start(ses->sp.width, ses->sp.height, ses->sp.stride,
+		    (uint32_t)cam_m2_dma_pa, ses->hdr_base, ses->sp.pix_mode, false);
+
+		cam_slot_power_on(&cam_slots[0]);
+		cam_i2c_set_fast(CAM_BUS_I2C2, true);
+		/* Exact S5KHM6 unlock + soft reset preamble from imgsensor_isp6s.ko open() */
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0xfcfcu, 0x4000u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0x0000u, 0x01d0u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0x0000u, 0x1ad6u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0xfcfcu, 0x4000u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0x6010u, 0x0001u);
+#ifndef HAKIOS_MMIO_TEST
+		delay_for_interval(30, NSEC_PER_MSEC);
+#endif
+		cam_i2c_write16_table(CAM_BUS_I2C2, ses->sensor_addr, s5khm6_init_regs,
+		    sizeof(s5khm6_init_regs) / sizeof(s5khm6_init_regs[0]),
+		    &ses->i2c_ok, &ses->i2c_fail);
+		if (mode == CAM_MODE_S5KHM6_1080P) {
+			cam_i2c_write16_table(CAM_BUS_I2C2, ses->sensor_addr, s5khm6_1920x1080_regs,
+			    sizeof(s5khm6_1920x1080_regs) / sizeof(s5khm6_1920x1080_regs[0]),
+			    &ses->i2c_ok, &ses->i2c_fail);
+		} else {
+			cam_i2c_write16_table(CAM_BUS_I2C2, ses->sensor_addr, s5khm6_4000x3000_regs,
+			    sizeof(s5khm6_4000x3000_regs) / sizeof(s5khm6_4000x3000_regs[0]),
+			    &ses->i2c_ok, &ses->i2c_fail);
+		}
+		cam_m3_apply_ae(mode, &ses->sp, ses->sensor_addr);
+		/* Stream ON (0x0103 = stream ON + mirror/flip from imgsensor_isp6s.ko) */
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0xfcfcu, 0x4000u);
+		if (cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0x0100u, 0x0103u)) ses->i2c_ok++; else ses->i2c_fail++;
+		cam_i2c_set_fast(CAM_BUS_I2C2, false);
+		cam_vio28_power(true, &ses->vio28_saved, &ses->vio28_enabled);
+		cam_m3_vcm_ok = cam_m3_vcm_init(cam_m3_focus) ? 1u : 0u;
+		cam_say("M3(%s): VCM init ok=%u addr=%#x vio28=%u pos=%u",
+		    ses->sp.label, cam_m3_vcm_ok, cam_m3_vcm_addr7, ses->vio28_enabled ? 1u : 0u, cam_m3_focus);
+	}
+
+	cam_say("M3(%s): stream ON (i2c=%u/%u)", ses->sp.label, ses->i2c_ok, ses->i2c_fail);
+#ifndef HAKIOS_MMIO_TEST
+	/* Skip warmup frames (~150 ms) so sensor rolling shutter & exposure settle */
+	delay_for_interval(150, NSEC_PER_MSEC);
+#endif
+	(void)cam_rd32(c_camsv2, CAMSV_INT_STATUS);
+	cam_wr32(c_camsv2, CAMSV_TG_VF_CON, 1u);
+	cam_dsb();
+	return true;
+}
+
+static void
+cam_m3_session_stop(struct cam_m3_session *ses)
+{
+	if (ses->mode == CAM_MODE_SC202V_MACRO) {
+		(void)cam_i2c_write8(CAM_BUS_I2C8, ses->sensor_addr, 0x0100u, 0x00u);
+		delay(5000);
+		cam_slot_power_off(&cam_slots[3]);
+	} else if (ses->mode == CAM_MODE_OV20B40_720P || ses->mode == CAM_MODE_OV20B40_5MP) {
+		(void)cam_i2c_write8(CAM_BUS_I2C4, ses->sensor_addr, 0x0100u, 0x00u);
+		delay(5000);
+		cam_slot_power_off(&cam_slots[1]);
+	} else if (ses->mode == CAM_MODE_S5KHM6_1080P || ses->mode == CAM_MODE_S5KHM6_12MP) {
+		if (cam_m3_vcm_ok) {
+			cam_m3_vcm_off();
+		}
+		cam_vio28_power(false, &ses->vio28_saved, &ses->vio28_enabled);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0xfcfcu, 0x4000u);
+		(void)cam_i2c_write16(CAM_BUS_I2C2, ses->sensor_addr, 0x0100u, 0x0000u);
+		delay(5000);
+		cam_slot_power_off(&cam_slots[0]);
+	}
+
+	cam_m2_camsv2_stop();
+
+	if (ses->mode == CAM_MODE_TEST_MODEL) {
+		cam_m2_seninf_tm_stop();
+	} else if (ses->mode == CAM_MODE_SC202V_MACRO) {
+		cam_m2_csi2b_stop();
+	} else if (ses->mode == CAM_MODE_OV20B40_720P || ses->mode == CAM_MODE_OV20B40_5MP) {
+		cam_m3_csi0_stop();
+	} else if (ses->mode == CAM_MODE_S5KHM6_1080P || ses->mode == CAM_MODE_S5KHM6_12MP) {
+		cam_m3_csi1_cphy_stop();
+	}
+
+	cam_wr32(c_camsys, CAMSYS_CG_SET, CAMSYS_M2_GATES);
+	cam_dsb();
+	if (ses->pd_rc == 1) {
+		(void)cam_m2_spm_off();
+	}
+	cam_m2_topclks_restore(&ses->clk_sv);
+}
+
+static void
+cam_m2_run_mode(uint32_t mode)
+{
+	struct cam_m3_session ses;
+	if (!cam_m3_session_start(mode, &ses)) {
+		return;
+	}
+
+	uint32_t poll_ms = (mode == CAM_MODE_TEST_MODEL) ? 500u : 1000u;
 	uint32_t int_acc = 0u, fbc2 = 0u, tg_st = 0u, mux_sz = 0u, done_ms = 0u;
 	uint32_t pkt_cnt = 0u, lfn = 0u, csi_irq = 0u;
+	uint32_t cur_slot = 0u, prev_wcnt = 0u, got_frames = 0u;
+	uint32_t want_frames = (ses.num_slots >= 2u) ? 2u : 1u;
+	uint32_t csi2 = SENINF_CSI2_BASE(ses.sp.seninf_idx);
+
 	for (uint32_t ms = 0; ms < poll_ms; ms++) {
 		delay(1000);
 		uint32_t st = cam_rd32(c_camsv2, CAMSV_INT_STATUS);
@@ -1460,20 +2110,24 @@ cam_m2_run(bool live_sc202v)
 		fbc2 = cam_rd32(c_camsv2, CAMSV_FBC_IMGO_CTL2);
 		tg_st = cam_rd32(c_camsv2, CAMSV_TG_INTER_ST);
 		mux_sz = cam_rd32(c_seninf, SENINF_MUX1_SIZE);
-		if (live_sc202v) {
-			uint32_t csi2 = SENINF_CSI2_BASE(SENINF_IDX_6);
+		if (ses.sp.slot_idx >= 0) {
 			pkt_cnt = cam_rd32(c_seninf, csi2 + CSI2_PACKET_CNT_STATUS);
 			lfn = cam_rd32(c_seninf, csi2 + CSI2_LINE_FRAME_NUM);
 			csi_irq |= cam_rd32(c_seninf, csi2 + CSI2_IRQ_STATUS);
 		}
 		uint32_t wcnt = (fbc2 >> 8) & 0xffu;
-		if ((int_acc & (CAMSV_INT_PASS1_DON | CAMSV_INT_SW_PASS1_DON)) && wcnt >= 1u) {
+		if ((st & (CAMSV_INT_PASS1_DON | CAMSV_INT_SW_PASS1_DON)) || wcnt != prev_wcnt) {
+			prev_wcnt = wcnt;
 			done_ms = ms + 1u;
-			if (wcnt >= 2u) {
+			got_frames++;
+			if (got_frames >= want_frames) {
 				break;
 			}
+			cur_slot = (cur_slot + 1u) % ses.num_slots;
+			cam_m2_camsv2_enqueue((uint32_t)cam_m2_dma_pa, cur_slot, ses.sstride, ses.hdr_base);
 		}
 	}
+
 	uint32_t ts = cam_rd32(c_camsv2, CAMSV_TG_TIME_STAMP);
 	uint32_t chk_hit = 0u;
 	for (uint32_t n = 0; n < SENINF_CAM_MUX_COUNT; n++) {
@@ -1482,78 +2136,58 @@ cam_m2_run(bool live_sc202v)
 		}
 	}
 
-	/* Cleanly stop sensor, PHY, CAMSV2, SENINF, and power down CAM PD */
-	if (live_sc202v) {
-		(void)cam_i2c_write8(CAM_BUS_I2C8, sc_addr, 0x0100u, 0x00u);
-		delay(5000);
-		cam_slot_power_off(&cam_slots[3]);
-	}
-	cam_m2_camsv2_stop();
-	if (live_sc202v) {
-		cam_m2_csi2b_stop();
-	} else {
-		cam_m2_seninf_tm_stop();
-	}
-	cam_wr32(c_camsys, CAMSYS_CG_SET, CAMSYS_M2_GATES);
-	cam_dsb();
-	if (pd_rc == 1) {
-		(void)cam_m2_spm_off();
-	}
-	cam_m2_topclks_restore(&clk_sv);
+	cam_m3_session_stop(&ses);
+	cam_cache_flush_inval(cam_m2_dma_va, ses.total_bytes);
 
-	/* Invalidate D-cache and inspect both DMA frame slots */
-	cam_cache_flush_inval(cam_m2_dma_va, total_bytes);
-
-	uint32_t chg[2] = { 0u, 0u };
-	uint32_t nz[2] = { 0u, 0u };
-	for (uint32_t k = 0; k < 2u; k++) {
-		const uint8_t *p = (const uint8_t *)(cam_m2_dma_va + k * sstride);
-		for (uint32_t i = 0; i < fbytes; i++) {
-			if (p[i] != CAM_M2_POISON) {
-				chg[k]++;
-			}
-			if (p[i] != 0u) {
-				nz[k]++;
-			}
+	uint32_t chg[4] = { 0u, 0u, 0u, 0u };
+	uint32_t nz[4]  = { 0u, 0u, 0u, 0u };
+	uint32_t best_slot = 0u;
+	for (uint32_t k = 0; k < ses.num_slots && k < 4u; k++) {
+		const uint8_t *p = (const uint8_t *)(cam_m2_dma_va + k * ses.sstride);
+		for (uint32_t i = 0; i < ses.fbytes; i++) {
+			if (p[i] != CAM_M2_POISON) chg[k]++;
+			if (p[i] != 0u) nz[k]++;
+		}
+		if (chg[k] >= chg[best_slot] && chg[k] > 0u) {
+			best_slot = k;
 		}
 	}
 
-	cam_m2_best_slot = (chg[1] >= chg[0] && chg[1] > 0u) ? 1u : 0u;
-	const uint8_t *best = (const uint8_t *)(cam_m2_dma_va + cam_m2_best_slot * sstride);
-	uint32_t best_chg = chg[cam_m2_best_slot];
-	uint32_t best_nz = nz[cam_m2_best_slot];
-	cam_m2_ready = (best_chg > 0u);
+	cam_m2_best_slot = best_slot;
+	const uint8_t *best = (const uint8_t *)(cam_m2_dma_va + best_slot * ses.sstride);
+	cam_m2_ready = (chg[best_slot] > 0u);
 	if (cam_m2_ready) {
 		cam_m2_seq++;
 	}
 	cam_m2_capture_time = mach_absolute_time();
 
-	const uint8_t *mid = best + (h / 2u) * stride;
-	if (live_sc202v) {
+	const uint8_t *mid = best + (ses.sp.height / 2u) * ses.sp.stride;
+	if (ses.sp.slot_idx >= 0) {
 		snprintf(cam_m2_summary, sizeof(cam_m2_summary),
-		    "mode=sc202v ok=%u pa=%#llx ms=%u i2c=%u/%u pkt=%#x lfn=%#x cirq=%#x int=%#x fbc=%#x tg=%#x muxsz=%#x chk=%#x ts=%#x chg0=%u chg1=%u nz=%u s0=%02x%02x%02x%02x mid=%02x%02x%02x%02x",
-		    cam_m2_ready ? 1u : 0u, (unsigned long long)cam_m2_dma_pa, done_ms,
-		    i2c_ok, i2c_fail, pkt_cnt, lfn, csi_irq,
+		    "mode=%s ok=%u pa=%#llx ms=%u i2c=%u/%u pkt=%#x lfn=%#x cirq=%#x int=%#x fbc=%#x tg=%#x muxsz=%#x chk=%#x ts=%#x chg0=%u chg1=%u nz=%u s0=%02x%02x%02x%02x mid=%02x%02x%02x%02x",
+		    ses.sp.label, cam_m2_ready ? 1u : 0u, (unsigned long long)cam_m2_dma_pa, done_ms,
+		    ses.i2c_ok, ses.i2c_fail, pkt_cnt, lfn, csi_irq,
 		    int_acc, fbc2, tg_st, mux_sz, chk_hit, ts,
-		    chg[0], chg[1], best_nz,
+		    chg[0], chg[1], nz[best_slot],
 		    best[0], best[1], best[2], best[3],
 		    mid[0], mid[1], mid[2], mid[3]);
 	} else {
 		snprintf(cam_m2_summary, sizeof(cam_m2_summary),
 		    "mode=tm ok=%u pa=%#llx ms=%u int=%#x fbc=%#x tg=%#x muxsz=%#x chk=%#x m1=%#x ts=%#x chg0=%u chg1=%u nz=%u s0=%02x%02x%02x%02x mid=%02x%02x%02x%02x",
 		    cam_m2_ready ? 1u : 0u, (unsigned long long)cam_m2_dma_pa, done_ms,
-		    int_acc, fbc2, tg_st, mux_sz, chk_hit, m1_ctl1_rst, ts,
-		    chg[0], chg[1], best_nz,
+		    int_acc, fbc2, tg_st, mux_sz, chk_hit, ses.m1_ctl1_rst, ts,
+		    chg[0], chg[1], nz[best_slot],
 		    best[0], best[1], best[2], best[3],
 		    mid[0], mid[1], mid[2], mid[3]);
 	}
-	cam_say("M2 done: %s", cam_m2_summary);
+	cam_say("M3 done: %s", cam_m2_summary);
 }
 
-/* ---- /dev/mtkcam0 read-only character device (struct hakios_camera_frame + RAW10 bytes) ---- */
+/* ---- /dev/mtkcam0 character device (struct hakios_camera_frame + MTK-LSB-10 RAW10 bytes) ---- */
 static int
 cam_m2_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	__atomic_store_n(&cam_m3_last_read_ns, cam_now_ns(), __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -1566,28 +2200,45 @@ cam_m2_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, _
 static int
 cam_m2_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
+	__atomic_store_n(&cam_m3_last_read_ns, cam_now_ns(), __ATOMIC_RELEASE);
+
 	if (!cam_m2_ready || cam_m2_dma_va == 0 || cam_m2_frame_bytes == 0u) {
 		return EIO;
 	}
+
+	uint32_t slot;
+	do {
+		slot = __atomic_load_n(&cam_m2_best_slot, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&cam_m3_read_slot, slot, __ATOMIC_SEQ_CST);
+	} while (__atomic_load_n(&cam_m2_best_slot, __ATOMIC_SEQ_CST) != slot);
+
+	uint32_t seq    = __atomic_load_n(&cam_m2_seq, __ATOMIC_ACQUIRE);
+	uint32_t w      = cam_m2_width;
+	uint32_t h      = cam_m2_height;
+	uint32_t stride = cam_m2_stride;
+	uint32_t fbytes = cam_m2_frame_bytes;
+	uint32_t sstride = cam_m2_slot_stride;
 
 	struct hakios_camera_frame hdr;
 	memset(&hdr, 0, sizeof(hdr));
 	memcpy(hdr.magic, HAKIOS_CAMERA_MAGIC, sizeof(hdr.magic));
 	hdr.header_bytes = (uint32_t)sizeof(hdr);
-	hdr.width = cam_m2_width;
-	hdr.height = cam_m2_height;
-	hdr.stride = cam_m2_stride;
-	hdr.format = 1u; /* MIPI RAW10 */
+	hdr.width = w;
+	hdr.height = h;
+	hdr.stride = stride;
+	hdr.format = 1u; /* MTK-LSB-10 RAW10 */
 	hdr.bayer = cam_m2_bayer;
-	hdr.sequence = cam_m2_seq;
+	hdr.sequence = seq;
 	hdr.time = cam_m2_capture_time;
 
-	uint64_t total = (uint64_t)sizeof(hdr) + cam_m2_frame_bytes;
+	uint64_t total = (uint64_t)sizeof(hdr) + fbytes;
 	int64_t off = uio_offset(uio);
-	if (off < 0) {
+		if (off < 0) {
+		__atomic_store_n(&cam_m3_read_slot, 0xffffffffu, __ATOMIC_SEQ_CST);
 		return EINVAL;
 	}
 	if ((uint64_t)off >= total) {
+		__atomic_store_n(&cam_m3_read_slot, 0xffffffffu, __ATOMIC_SEQ_CST);
 		return 0;
 	}
 
@@ -1596,16 +2247,18 @@ cam_m2_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		size_t n = MIN((size_t)(sizeof(hdr) - (size_t)off), (size_t)uio_resid(uio));
 		err = uiomove((caddr_t)&hdr + (size_t)off, (int)n, uio);
 		if (err != 0) {
+			__atomic_store_n(&cam_m3_read_slot, 0xffffffffu, __ATOMIC_SEQ_CST);
 			return err;
 		}
 		off = uio_offset(uio);
 	}
 	if ((uint64_t)off >= sizeof(hdr) && (uint64_t)off < total && uio_resid(uio) > 0) {
 		size_t boff = (size_t)((uint64_t)off - sizeof(hdr));
-		size_t n = MIN((size_t)(cam_m2_frame_bytes - boff), (size_t)uio_resid(uio));
-		const char *base = (const char *)(cam_m2_dma_va + cam_m2_best_slot * cam_m2_slot_stride);
+		size_t n = MIN((size_t)(fbytes - boff), (size_t)uio_resid(uio));
+		const char *base = (const char *)(cam_m2_dma_va + slot * sstride);
 		err = uiomove(__DECONST(caddr_t, base + boff), (int)n, uio);
 	}
+	__atomic_store_n(&cam_m3_read_slot, 0xffffffffu, __ATOMIC_SEQ_CST);
 	return err;
 }
 
@@ -1631,28 +2284,168 @@ cam_m2_register_dev(void)
 	}
 	int major = cdevsw_add(-1, &cam_m2_cdevsw);
 	if (major >= 0 &&
-	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644, "mtkcam0") != NULL) {
+	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "mtkcam0") != NULL) {
 		cam_m2_dev_made = true;
-		cam_say("M2: /dev/mtkcam0 registered (major=%d)", major);
+		cam_say("M3: /dev/mtkcam0 registered (major=%d, mode=0666)", major);
 	} else {
-		cam_say("M2: /dev/mtkcam0 registration failed (major=%d)", major);
+		cam_say("M3: /dev/mtkcam0 registration failed (major=%d)", major);
 	}
 }
 
 #ifndef HAKIOS_MMIO_TEST
 static void
+cam_m3_stream_thread(__unused void *param, __unused wait_result_t wr)
+{
+	for (;;) {
+		uint32_t target = __atomic_load_n(&cam_m3_stream_target, __ATOMIC_ACQUIRE);
+		if (target == CAM_MODE_OFF) {
+			break;
+		}
+		if (__atomic_exchange_n(&cam_m2_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+			delay_for_interval(10, NSEC_PER_MSEC);
+			continue;
+		}
+
+		struct cam_m3_session ses;
+		if (!cam_m3_session_start(target, &ses)) {
+			__atomic_store_n(&cam_m3_stream_target, CAM_MODE_OFF, __ATOMIC_RELEASE);
+			__atomic_store_n(&cam_m2_busy, 0u, __ATOMIC_RELEASE);
+			break;
+		}
+
+		cam_m2_register_dev();
+		__atomic_store_n(&cam_m3_stream_active, target, __ATOMIC_RELEASE);
+		__atomic_store_n(&cam_m3_last_read_ns, cam_now_ns(), __ATOMIC_RELEASE);
+
+		uint32_t cur_slot = 0u, prev_done_slot = 0xffffffffu, prev_wcnt = 0u, frames = 0u, pending_p1_done = 0u;
+		uint32_t fh_ok = 0u, fh_miss = 0u;
+		uint32_t csi2 = SENINF_CSI2_BASE(ses.sp.seninf_idx);
+		uint32_t last_muxsz = 0u, last_pkt = 0u;
+
+		/* Poison slot 0 frame header so PASS1_DON verifies exact hardware-written slot */
+		*(volatile uint32_t *)(cam_m2_dma_va + ses.hdr_base) = 0x5a5a5a5au;
+		cam_cache_flush_inval(cam_m2_dma_va + ses.hdr_base, 64u);
+
+		for (;;) {
+			uint32_t want = __atomic_load_n(&cam_m3_stream_target, __ATOMIC_ACQUIRE);
+			if (want != target) {
+				break;
+			}
+			uint64_t last_rd = __atomic_load_n(&cam_m3_last_read_ns, __ATOMIC_ACQUIRE);
+			uint64_t now_ns = cam_now_ns();
+			if (now_ns > last_rd && (now_ns - last_rd) > 4000000000ULL) {
+				cam_say("M3(%s): 4s idle watchdog -> powering down (frames=%u)", ses.sp.label, frames);
+				__atomic_store_n(&cam_m3_stream_target, CAM_MODE_OFF, __ATOMIC_RELEASE);
+				break;
+			}
+
+			uint32_t st = cam_rd32(c_camsv2, CAMSV_INT_STATUS);
+			pending_p1_done |= (st & CAMSV_INT_PASS1_DON);
+			uint32_t fbc2 = cam_rd32(c_camsv2, CAMSV_FBC_IMGO_CTL2);
+			uint32_t wcnt = (fbc2 >> 8) & 0xffu;
+			uint32_t fbc_cnt = (fbc2 >> 16) & 0xffu;
+			/*
+			 * Require PASS1_DON + wcnt advance + fbc_cnt == 0 so IMGO DMA is 100%
+			 * idle before we invalidate cache, publish done_slot, and toggle DB_EN
+			 * for the next slot.
+			 */
+			bool frame_done = (ses.sp.slot_idx >= 0)
+			    ? (pending_p1_done != 0u && wcnt != prev_wcnt && fbc_cnt == 0u)
+			    : (wcnt != prev_wcnt && fbc_cnt == 0u);
+			if (frame_done) {
+				pending_p1_done = 0u;
+				prev_wcnt = wcnt;
+				uint32_t done_slot = cur_slot;
+				vm_offset_t done_fh = cam_m2_dma_va + ses.hdr_base + done_slot * 0x1000u;
+				cam_cache_flush_inval(done_fh, 64u);
+				if (*(volatile uint32_t *)done_fh != 0x5a5a5a5au) {
+					fh_ok++;
+				} else {
+					fh_miss++;
+				}
+				cam_cache_flush_inval(cam_m2_dma_va + done_slot * ses.sstride, ses.fbytes);
+				cam_m2_capture_time = mach_absolute_time();
+				__atomic_store_n(&cam_m2_best_slot, done_slot, __ATOMIC_SEQ_CST);
+				cam_m2_ready = true;
+				__atomic_add_fetch(&cam_m2_seq, 1u, __ATOMIC_SEQ_CST);
+				frames++;
+				last_muxsz = cam_rd32(c_seninf, SENINF_MUX1_SIZE);
+				if (ses.sp.slot_idx >= 0) {
+					last_pkt = cam_rd32(c_seninf, csi2 + CSI2_PACKET_CNT_STATUS);
+				}
+
+				if (__atomic_exchange_n(&cam_m3_ae_dirty, 0u, __ATOMIC_ACQ_REL) != 0u &&
+				    ses.sp.slot_idx >= 0) {
+					cam_m3_apply_ae(target, &ses.sp, ses.sensor_addr);
+				}
+				if (__atomic_exchange_n(&cam_m3_af_dirty, 0u, __ATOMIC_ACQ_REL) != 0u &&
+				    (target == CAM_MODE_S5KHM6_1080P || target == CAM_MODE_S5KHM6_12MP) &&
+				    cam_m3_vcm_ok) {
+					(void)cam_m3_vcm_move(cam_m3_focus);
+				}
+
+				/*
+				 * Pick next DMA slot avoiding done_slot (new best_slot),
+				 * prev_done_slot (grace period for concurrent readers), and
+				 * pinned read_slot -> strictly zero DMA/uiomove overlap.
+				 */
+				uint32_t pinned = __atomic_load_n(&cam_m3_read_slot, __ATOMIC_SEQ_CST);
+				uint32_t next_slot = (cur_slot + 1u) % ses.num_slots;
+				if (ses.num_slots >= 4u) {
+					for (uint32_t tries = 0; tries < ses.num_slots; tries++) {
+						if (next_slot != done_slot && next_slot != prev_done_slot && next_slot != pinned) {
+							break;
+						}
+						next_slot = (next_slot + 1u) % ses.num_slots;
+					}
+				} else if (ses.num_slots >= 3u) {
+					for (uint32_t tries = 0; tries < ses.num_slots; tries++) {
+						if (next_slot != done_slot && next_slot != pinned) {
+							break;
+						}
+						next_slot = (next_slot + 1u) % ses.num_slots;
+					}
+				}
+				prev_done_slot = done_slot;
+				cur_slot = next_slot;
+				vm_offset_t next_fh = cam_m2_dma_va + ses.hdr_base + cur_slot * 0x1000u;
+				*(volatile uint32_t *)next_fh = 0x5a5a5a5au;
+				cam_cache_flush_inval(next_fh, 64u);
+				cam_m2_camsv2_enqueue((uint32_t)cam_m2_dma_pa, cur_slot, ses.sstride, ses.hdr_base);
+			}
+			delay_for_interval(1, NSEC_PER_MSEC);
+		}
+
+		cam_m3_session_stop(&ses);
+		snprintf(cam_m2_summary, sizeof(cam_m2_summary),
+		    "stream=%s frames=%u seq=%u vcm=%u fh=%u/%u i2c=%u/%u pkt=%#x muxsz=%#x",
+		    ses.sp.label, frames, cam_m2_seq, cam_m3_vcm_ok, fh_ok, fh_miss, ses.i2c_ok, ses.i2c_fail, last_pkt, last_muxsz);
+		cam_say("M3 stream stopped: %s", cam_m2_summary);
+		__atomic_store_n(&cam_m3_stream_active, CAM_MODE_OFF, __ATOMIC_RELEASE);
+		__atomic_store_n(&cam_m2_busy, 0u, __ATOMIC_RELEASE);
+	}
+
+	__atomic_store_n(&cam_m3_stream_thread_up, 0u, __ATOMIC_RELEASE);
+	thread_terminate(current_thread());
+}
+
+static void
 cam_m2_thread(__unused void *param, __unused wait_result_t wr)
 {
 	delay_for_interval(2000, NSEC_PER_MSEC);
-	cam_m2_run(cam_m2_level >= 3u);
-	if (cam_m2_ready) {
-		cam_m2_register_dev();
+	uint32_t init_mode = (cam_m2_level >= 3u) ? CAM_MODE_SC202V_MACRO : CAM_MODE_TEST_MODEL;
+	if (__atomic_exchange_n(&cam_m2_busy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		cam_m2_run_mode(init_mode);
+		if (cam_m2_ready) {
+			cam_m2_register_dev();
+		}
+		__atomic_store_n(&cam_m2_busy, 0u, __ATOMIC_RELEASE);
 	}
 	thread_terminate(current_thread());
 }
 #endif
 
-/* ---- Read-only sysctl telemetry: kern.hakios.cam_probe, cam_mask, cam_m2 ---- */
+/* ---- Sysctl telemetry & live camera control (kern.hakios.cam_*) ---- */
 SYSCTL_DECL(_kern_hakios);
 
 static int
@@ -1695,16 +2488,23 @@ sysctl_hakios_cam_capture SYSCTL_HANDLER_ARGS
 	if (err != 0 || !changed) {
 		return err;
 	}
-	if (val != 2 && val != 3) {
+	if (val < 1 || val > 6) {
 		return EINVAL;
 	}
 	if (!c_camsv2 || !c_seninf || !c_spm) {
 		return ENXIO;
 	}
+	/* Stop any running stream before a single-shot capture */
+	if (__atomic_load_n(&cam_m3_stream_active, __ATOMIC_ACQUIRE) != CAM_MODE_OFF) {
+		__atomic_store_n(&cam_m3_stream_target, CAM_MODE_OFF, __ATOMIC_RELEASE);
+		for (unsigned wait = 0; wait < 200u && __atomic_load_n(&cam_m3_stream_active, __ATOMIC_ACQUIRE) != CAM_MODE_OFF; wait++) {
+			delay(5000);
+		}
+	}
 	if (__atomic_exchange_n(&cam_m2_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
 		return EBUSY;
 	}
-	cam_m2_run(val >= 3);
+	cam_m2_run_mode((uint32_t)val);
 	if (cam_m2_ready) {
 		cam_m2_register_dev();
 	}
@@ -1712,25 +2512,127 @@ sysctl_hakios_cam_capture SYSCTL_HANDLER_ARGS
 	return cam_m2_ready ? 0 : EIO;
 }
 
+static int
+sysctl_hakios_cam_stream SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	int val = (int)__atomic_load_n(&cam_m3_stream_active, __ATOMIC_ACQUIRE);
+	int changed = 0;
+	int err = sysctl_io_number(req, (long long)val, sizeof(val), &val, &changed);
+	if (err != 0 || !changed) {
+		return err;
+	}
+	if (val < 0 || val > 5) {
+		return EINVAL;
+	}
+	if (!c_camsv2 || !c_seninf || !c_spm) {
+		return ENXIO;
+	}
+	__atomic_store_n(&cam_m3_last_read_ns, cam_now_ns(), __ATOMIC_RELEASE);
+	__atomic_store_n(&cam_m3_stream_target, (uint32_t)val, __ATOMIC_RELEASE);
+#ifndef HAKIOS_MMIO_TEST
+	if (val != 0 && __atomic_exchange_n(&cam_m3_stream_thread_up, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		thread_t th;
+		if (kernel_thread_start(cam_m3_stream_thread, NULL, &th) == KERN_SUCCESS) {
+			thread_deallocate(th);
+		} else {
+			__atomic_store_n(&cam_m3_stream_thread_up, 0u, __ATOMIC_RELEASE);
+			__atomic_store_n(&cam_m3_stream_target, CAM_MODE_OFF, __ATOMIC_RELEASE);
+			return ENOMEM;
+		}
+	}
+#endif
+	return 0;
+}
+
+static int
+sysctl_hakios_cam_gain SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	int val = (int)cam_m2_gain;
+	int changed = 0;
+	int err = sysctl_io_number(req, (long long)val, sizeof(val), &val, &changed);
+	if (err != 0 || !changed) {
+		return err;
+	}
+	if (val < 0) val = 0;
+	if (val > 15) val = 15;
+	cam_m2_gain = (uint32_t)val;
+	__atomic_store_n(&cam_m3_ae_dirty, 1u, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static int
+sysctl_hakios_cam_exposure SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	int val = (int)cam_m2_exposure;
+	int changed = 0;
+	int err = sysctl_io_number(req, (long long)val, sizeof(val), &val, &changed);
+	if (err != 0 || !changed) {
+		return err;
+	}
+	if (val < 16) val = 16;
+	if (val > 6200) val = 6200;
+	cam_m2_exposure = (uint32_t)val;
+	__atomic_store_n(&cam_m3_ae_dirty, 1u, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static int
+sysctl_hakios_cam_focus SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	int val = (int)cam_m3_focus;
+	int changed = 0;
+	int err = sysctl_io_number(req, (long long)val, sizeof(val), &val, &changed);
+	if (err != 0 || !changed) {
+		return err;
+	}
+	if (val < 0) val = 0;
+	if (val > 1023) val = 1023;
+	cam_m3_focus = (uint32_t)val;
+	__atomic_store_n(&cam_m3_af_dirty, 1u, __ATOMIC_RELEASE);
+	return 0;
+}
+
 SYSCTL_PROC(_kern_hakios, OID_AUTO, cam_m2,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sysctl_hakios_cam_m2, "A",
-    "MT6789 camera M2-A/M2-B CAMSV2 DMA capture summary");
+    "MT6789 camera M2/M3 CAMSV2 DMA capture summary");
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, cam_capture,
-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sysctl_hakios_cam_capture, "I",
-    "Trigger on-demand camera capture (2=TM 640x480 RAW10, 3=SC202V 1600x1200 RAW10)");
+    "Single-shot capture (1=OV20B40 720p, 2=TM, 3=SC202V, 4=S5KHM6 1080p, 5=OV20B40 5MP, 6=S5KHM6 12MP)");
 
-SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_gain,
-    CTLFLAG_RW | CTLFLAG_LOCKED,
-    &cam_m2_gain, 0,
-    "SC202V coarse analog gain reg 0x3e09 (0=1x, 1=2x, 3=4x, 7=8x, 15=16x)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cam_stream,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_cam_stream, "I",
+    "Continuous live streaming (0=stop, 1=OV20B40 720p, 2=TM, 3=SC202V, 4=S5KHM6 1080p, 5=OV20B40 5MP)");
 
-SYSCTL_UINT(_kern_hakios, OID_AUTO, cam_exposure,
-    CTLFLAG_RW | CTLFLAG_LOCKED,
-    &cam_m2_exposure, 0,
-    "SC202V exposure in half-lines (16..2400, default 1244 ~ 33ms)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cam_gain,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_cam_gain, "I",
+    "Camera coarse analog gain (0=1x .. 15=16x)");
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cam_exposure,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_cam_exposure, "I",
+    "Camera exposure in lines/half-lines (16..3800)");
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cam_focus,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_cam_focus, "I",
+    "S5KHM6 VCM autofocus DAC position (0=infinity .. 1023=macro)");
 
 void
 mtk_cam_tanzanite_init(void)
@@ -1791,9 +2693,12 @@ mtk_cam_tanzanite_init(void)
 		c_seninf   = ml_io_map((vm_offset_t)b->blocks.seninf, 0xa000);
 		c_camsv2   = ml_io_map((vm_offset_t)b->blocks.camsv2, 0x1000);
 		c_mipi_rx  = ml_io_map((vm_offset_t)b->blocks.mipi_rx, 0x10000);
+		if (b->blocks.pwrap != 0) {
+			c_pwrap = ml_io_map((vm_offset_t)b->blocks.pwrap, 0x1000);
+		}
 		snprintf(cam_m2_summary, sizeof(cam_m2_summary), "pending");
 #ifdef HAKIOS_MMIO_TEST
-		cam_m2_run(level >= 3u);
+		cam_m2_run_mode(level >= 3u ? CAM_MODE_SC202V_MACRO : CAM_MODE_TEST_MODEL);
 		if (cam_m2_ready) {
 			cam_m2_register_dev();
 		}
@@ -1802,7 +2707,7 @@ mtk_cam_tanzanite_init(void)
 		if (kernel_thread_start(cam_m2_thread, NULL, &th) == KERN_SUCCESS) {
 			thread_deallocate(th);
 		} else {
-			cam_say("M2: kernel_thread_start failed");
+			cam_say("M3: kernel_thread_start failed");
 			snprintf(cam_m2_summary, sizeof(cam_m2_summary), "thread-error");
 		}
 #endif

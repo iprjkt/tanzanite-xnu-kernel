@@ -17,6 +17,7 @@ cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_torch.c" "$ROOT/kernel/overlay/bsd/d
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_haptic.c" "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c" "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c" "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c"
+[ -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_cam_tanzanite_tables.h" ] && cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_cam_tanzanite_tables.h" "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite_tables.h"
 cp -f "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c" "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c"
 if [ -d "$UPSTREAM/kernel/overlay/bsd/miscfs/ext2" ]; then
 	cp -f "$UPSTREAM/kernel/overlay/bsd/miscfs/ext2/"*.[ch] "$ROOT/kernel/overlay/bsd/miscfs/ext2/"

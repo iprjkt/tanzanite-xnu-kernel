@@ -22,6 +22,7 @@ cp -f "$ROOT/devices/tanzanite/board.toml" "$UPSTREAM/devices/tanzanite/board.to
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_haptic.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_haptic.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_backlight.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_backlight.c"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_cam_tanzanite.c"
+[ -f "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite_tables.h" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_cam_tanzanite_tables.h" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_cam_tanzanite_tables.h"
 [ -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" ] && cp -f "$ROOT/kernel/overlay/bsd/dev/mtk_usb.c" "$UPSTREAM/kernel/overlay/bsd/dev/mtk_usb.c"
 if [ -d "$ROOT/kernel/overlay/bsd/miscfs/ext2" ]; then
     cp -f "$ROOT/kernel/overlay/bsd/miscfs/ext2/"*.[ch] "$UPSTREAM/kernel/overlay/bsd/miscfs/ext2/"
